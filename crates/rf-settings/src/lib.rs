@@ -2570,6 +2570,10 @@ pub struct Settings {
     pub dock_icon_gap: u8,
     /// The size of the window previews over the Dock's icons, in percent of the normal (issue 463): 80, 100, 130 or 160.
     pub dock_preview_size: u8,
+    /// Temporarily reveal the window when the pointer rests on its thumbnail.
+    pub dock_preview_peek: bool,
+    /// Time on a thumbnail in 10 ms units, using the same choices as dock reveal.
+    pub dock_preview_peek_delay: u8,
     /// How long the hover preview stays after the pointer leaves the icon or the preview, in ms (220 to 500; default 300; issue 6202).
     /// Clamped above `SWAP_MS` (200) where it is applied so an open preview does not close before a swap.
     pub dock_preview_close_ms: u16,
@@ -3434,6 +3438,8 @@ impl Default for Settings {
             dock_edge_gap: 4,
             dock_icon_gap: 10,
             dock_preview_size: 100,
+            dock_preview_peek: false,
+            dock_preview_peek_delay: 30,
             dock_preview_close_ms: 300,
             dock_preview_near: false,
             dock_ignored_apps: String::new(),
