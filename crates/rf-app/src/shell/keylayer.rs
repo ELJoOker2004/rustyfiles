@@ -36,6 +36,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use gpui::*;
 use rf_win::shellhost::ShellMode;
+use rf_win::shellhost::appcmd::VolumeAction;
 use rf_win::shellhost::input_panel::{self, View};
 use rf_win::switcher::chord::{Effect, Scope};
 use rf_win::winkey::{Beat, ClipKey, Combo, Deliver, EmojiKey, HEARTBEAT_EVERY_MS, KeyService, Posted, Shared};
@@ -224,6 +225,8 @@ pub trait Actions {
     fn toggle_notifications(&mut self) -> bool;
     /// Ctrl+Shift+Esc: the HyperTask add-on, or Windows' Task Manager when it cannot be had.
     fn open_task_manager(&mut self);
+    /// A volume key: the volume goes a step up or down, or is muted.
+    fn volume(&mut self, action: VolumeAction);
     /// An effect of the chord, for the open switcher.
     fn apply(&mut self, effect: Effect);
     /// Closes the switcher if one is open and says whether there was one.
@@ -404,6 +407,14 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
                 a.log("ctrl+shift+esc: the task manager");
             }
         }
+        Posted::Volume(action) => {
+            // (no line for each press: a held key would fill the log)
+            if log_only {
+                a.log("a volume key: would change the volume (log only)");
+            } else {
+                a.volume(action);
+            }
+        }
         Posted::Lost => {
             if !log_only && a.close_switcher() {
                 a.log("switcher: closed (the keyboard layer lost track of the chord)");
@@ -414,8 +425,10 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
 
 // ---------------------------------------------------------------- the real actions
 
-/// How long after a tap of the Windows key the window in front is looked at (Windows' Start needs a moment to come up).
+/// How long after a tap of the Windows key the window in front is looked at (Windows' Start needs a moment to come up), and how often
+/// in that time: with one look at the end, a Start that a second press had closed by then was missed.
 const AFTER_TAP_MS: u64 = 700;
+const AFTER_TAP_STEP_MS: u64 = 100;
 
 /// Whether a window's description (`rf_win::window::describe`: handle, program, class, title) is Windows' own Start menu or its
 /// search, which is what a tap of the Windows key opens when nothing holds it shut. Pure.
@@ -446,13 +459,21 @@ impl Actions for GpuiActions<'_> {
         // for each tap that was taken; another window's title is written only when it is Windows' Start.
         self.cx
             .spawn(async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(AFTER_TAP_MS)).await;
-                let front = rf_win::window::describe(rf_win::window::foreground());
-                if is_windows_start(&front) {
-                    log::warn!("start: Windows' own Start is in front {AFTER_TAP_MS} ms after the tap ({front}): the mask key did not keep it shut");
-                } else {
-                    log::info!("start: Windows' own Start is not in front {AFTER_TAP_MS} ms after the tap");
+                let mut last = 0;
+                for ms in (AFTER_TAP_STEP_MS..=AFTER_TAP_MS).step_by(AFTER_TAP_STEP_MS as usize) {
+                    cx.background_executor().timer(std::time::Duration::from_millis(AFTER_TAP_STEP_MS)).await;
+                    // (a window is described only when it is another one than at the last look: that opens its process)
+                    let now = rf_win::window::foreground();
+                    if std::mem::replace(&mut last, now) == now {
+                        continue;
+                    }
+                    let front = rf_win::window::describe(now);
+                    if is_windows_start(&front) {
+                        log::warn!("start: Windows' own Start is in front {ms} ms after the tap ({front}): the mask key did not keep it shut");
+                        return;
+                    }
                 }
+                log::info!("start: Windows' own Start did not come to the front within {AFTER_TAP_MS} ms of the tap");
             })
             .detach();
         done
@@ -575,6 +596,10 @@ impl Actions for GpuiActions<'_> {
         crate::dock::actions::open_task_manager_using(None, true);
     }
 
+    fn volume(&mut self, action: VolumeAction) {
+        rf_win::shellhost::appcmd::volume_key(action);
+    }
+
     fn apply(&mut self, effect: Effect) {
         switcher::apply_effect(effect, self.cx);
     }
@@ -670,6 +695,19 @@ pub fn task_manager_wanted(role: Role, setting: bool, installed: bool, dock_enab
     setting && installed && (role == Role::Dock || !dock_enabled)
 }
 
+/// Whether the Dock takes the volume keys so that Windows' volume pop-up stays away (`dock_hide_volume_popup`): only beside Explorer, which
+/// is whose pop-up it is. As the shell the keys come through the shell hook (`rf_win::shellhost::appcmd`).
+pub fn volume_keys_wanted(role: Role, setting: bool, dock_enabled: bool, mode: Option<ShellMode>) -> bool {
+    setting && role == Role::Dock && dock_enabled && mode == Some(ShellMode::Beside)
+}
+
+static VOLUME_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the volume keys are ours at the moment: then nobody else shows the level (HyperIsland asks).
+pub fn volume_keys_ours() -> bool {
+    VOLUME_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Probes {
     default_fm: bool,
@@ -722,7 +760,7 @@ struct ProbeFlags {
 impl ProbeFlags {
     fn from_settings(s: &Settings) -> Self {
         Self {
-            dock_enabled: s.dock_enabled,
+            dock_enabled: crate::dock::parts::host_wanted(s),
             hypertask_key: s.hypertask_key,
             emoji_panel: s.emoji_panel,
             shell_clip_panel: s.shell_clip_panel,
@@ -864,10 +902,12 @@ fn apply(cx: &mut App, role: Role) {
     let probes = cx.try_global::<Probes>().copied().unwrap_or_default();
     let (win, alt) = if role == Role::Dock { wanted(s) } else { (false, false) };
     let mode = if role == Role::Dock { super::live::current() } else { probes.mode };
-    let dock_enabled = dock_in_charge(role, s.dock_enabled, probes.dock_answers);
+    let dock_enabled = dock_in_charge(role, crate::dock::parts::host_wanted(s), probes.dock_answers);
     let win_e = win_e_wanted(role, probes.default_fm, dock_enabled);
     let task_manager = task_manager_wanted(role, s.hypertask_key, probes.hypertask, dock_enabled);
     let search_tap = search_tap_wanted(role, s, dock_enabled);
+    // (desktop only: there is no Dock to show the volume, so Windows' pop-up stays)
+    let volume = volume_keys_wanted(role, s.dock_hide_volume_popup && !s.desktop_only, dock_enabled, mode);
     let combos = role == Role::Dock && combos_wanted(win, mode);
     let emoji = s.emoji_panel;
     let history = clip_panel_takes(View::Clipboard, s.shell_clip_panel, win, mode);
@@ -877,7 +917,7 @@ fn apply(cx: &mut App, role: Role) {
         cx.set_global(PanelOwner { _claim: claim });
     }
     let owner = cx.has_global::<PanelOwner>();
-    if !win && !alt && !win_e && !task_manager && !search_tap && !owner {
+    if !win && !alt && !win_e && !task_manager && !search_tap && !volume && !owner {
         stop_because(cx, "no shortcuts wanted");
         if role == Role::Dock { note_hook(win, alt, true); }
         return;
@@ -908,6 +948,8 @@ fn apply(cx: &mut App, role: Role) {
     shared.set_emoji(emoji && host.installed);
     if !history || !host.installed { shared.set_history(false); }
     shared.set_task_manager(task_manager && host.installed);
+    shared.set_volume(volume && host.installed);
+    VOLUME_KEYS.store(volume && host.installed && !host.log_only, std::sync::atomic::Ordering::Relaxed);
     shared.set_grave_left(grave_left);
     shared.set_chords_left(snip_left, win_v_left);
     let dock_keys = role == Role::Dock && win && dock_enabled;
@@ -955,6 +997,10 @@ fn apply(cx: &mut App, role: Role) {
             // (issue 4296)
             if snip_left { line.push_str("; Win+Shift+S is left to other programs"); }
             if win_v_left && !history { line.push_str("; Win+V is left to other programs"); }
+        }
+        if volume {
+            let what = "the volume keys are ours, without Windows' pop-up";
+            line = if win || alt || win_e || task_manager || emoji || history || search_tap { format!("{line}; {what}") } else { format!("keys: ready - {what}") };
         }
         if line != host.last_ready {
             log::info!("{line}");
@@ -1005,7 +1051,9 @@ fn stop_because(cx: &mut App, why: &str) {
         shared.set_wanted(false, false);
         shared.set_win_e(false);
         shared.set_task_manager(false);
+        shared.set_volume(false);
     }
+    VOLUME_KEYS.store(false, std::sync::atomic::Ordering::Relaxed);
     drop(host);
     log::info!("keys: stopping the layer ({why})");
     crate::snip::set_backup_hotkey(false, cx);
@@ -1147,6 +1195,8 @@ mod tests {
 
     // (explicit names: `super::*` would bring in the toolkit's own `test` attribute, which replaces the standard one)
     use super::{Actions, Settings, clip_panel_takes, combos_wanted, handle, is_windows_start, keys_left, log_only_from, ready_line, snip_backup_wanted, wanted, windows_switcher_takes_full_screen};
+    use rf_win::shellhost::ShellMode;
+    use rf_win::shellhost::appcmd::VolumeAction;
     use rf_win::shellhost::input_panel::View;
     use rf_win::switcher::chord::{Effect, Scope};
     use rf_win::winkey::fakes::FakeCanary;
@@ -1181,6 +1231,7 @@ mod tests {
         input_panels: Vec<View>,
         clip_keys: Vec<ClipKey>,
         task_managers: u32,
+        volumes: Vec<VolumeAction>,
         layouts: u32,
         apps: Vec<u8>,
         searches: u32,
@@ -1253,6 +1304,9 @@ mod tests {
         }
         fn open_task_manager(&mut self) {
             self.task_managers += 1;
+        }
+        fn volume(&mut self, action: VolumeAction) {
+            self.volumes.push(action);
         }
         fn apply(&mut self, effect: Effect) {
             self.applied.push(effect);
@@ -1659,6 +1713,19 @@ mod tests {
         let mut f = Fake::default();
         handle(Posted::WinCombo(rf_win::winkey::Combo::Search), true, &shared(), &mut f);
         assert_eq!(f.searches, 0, "log only: nothing opens");
+    }
+
+    #[test]
+    fn the_volume_keys_are_the_docks_only_beside_explorer_and_change_the_volume() {
+        use super::{Role, volume_keys_wanted};
+        assert!(volume_keys_wanted(Role::Dock, true, true, Some(ShellMode::Beside)));
+        assert!(!volume_keys_wanted(Role::Dock, false, true, Some(ShellMode::Beside)), "off: Windows' own keys and pop-up");
+        assert!(!volume_keys_wanted(Role::Dock, true, true, Some(ShellMode::Shell)), "no Explorer, no pop-up of its");
+        assert!(!volume_keys_wanted(Role::Dock, true, true, None) && !volume_keys_wanted(Role::Main, true, true, Some(ShellMode::Beside)));
+        let mut f = Fake::default();
+        handle(Posted::Volume(VolumeAction::Up), false, &shared(), &mut f);
+        handle(Posted::Volume(VolumeAction::Up), true, &shared(), &mut f);
+        assert_eq!(f.volumes, vec![VolumeAction::Up], "log only: the volume stays");
     }
 
     #[test]

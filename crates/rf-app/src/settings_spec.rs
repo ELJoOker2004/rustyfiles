@@ -423,6 +423,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_labels", Some(DockLook), Top),
     p("dock_text_color", Some(DockLook), Top),
     p("dock_windows_font", Some(DockLook), Top),
+    p("dock_active_accent", Some(DockLook), Top),
     p("dock_lively", Some(DockLook), Top),
     p("dock_start_grow", Some(DockLook), Top),
     p("dock_lock_icons", Some(DockLook), Top),
@@ -454,6 +455,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_preview_peek_delay", Some(DockApps), Child),
     p("dock_preview_close_ms", Some(DockApps), Child),
     p("dock_preview_near", Some(DockApps), Child),
+    p("dock_preview_controls", Some(DockApps), Child),
     p("dock_preview_middle_close", Some(DockApps), Child),
     p("dock_middle_click_end_task", Some(DockApps), Top),
     p("dock_app_menu", Some(DockApps), Top),
@@ -483,6 +485,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_tray_all_icons", Some(DockTray), Child),
     p("dock_tray_compact", Some(DockTray), Child),
     p("dock_tray_two_rows", Some(DockTray), Child),
+    p("dock_tray_chevron_left", Some(DockTray), Child),
     p("dock_status_order", Some(DockTray), Top),
     p("dock_status_hidden", Some(DockTray), Top),
     p("dock_show_desktop", Some(DockTray), Top),
@@ -493,6 +496,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_volume_mixer", Some(DockTray), Child),
     p("dock_volume_right_click_menu", Some(DockTray), Top),
     p("shell_volume_keys", Some(DockTray), Top),
+    p("dock_hide_volume_popup", Some(DockTray), Top),
     p("dock_own_calendar", Some(DockTray), Top),
     p("dock_calendar_url", Some(DockTray), Child),
     p("dock_clock_seconds", Some(DockTray), Top),
@@ -509,6 +513,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_switcher_leave_grave", Some(DockAltTab), Top),
     // 1.3 dock/desktop
     p("shell_desktop_cover", Some(DockDesktop), Hero),
+    p("desktop_only", Some(DockDesktop), Top),
     p("desktop_show_icons", Some(DockDesktop), Top),
     p("desktop_corner_radius", Some(DockDesktop), Top),
     p("desktop_live_wallpaper", Some(DockDesktop), Top),
@@ -557,6 +562,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("grid_center", Some(FilesView), Top),
     p("heatmap", Some(FilesView), Top),
     p("heatmap_style", Some(FilesView), Child),
+    p("heatmap_date", Some(FilesView), Child),
     // 1.4 files/layout
     p("sync_layout", Some(FilesLayout), Top),
     p("default_view", Some(FilesLayout), Top),
@@ -685,6 +691,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("tab_shows_path", Some(Tabs), Top),
     p("tab_terminal_button", Some(Tabs), Top),
     p("tabs_reach_top", Some(Tabs), Top),
+    p("tab_wheel_switch", Some(Tabs), Top),
     p("vertical_tabs", Some(Tabs), Top),
     p("vertical_tabs_collapsed", Some(Tabs), Child),
     p("vertical_tabs_width", Some(Tabs), State),
@@ -756,6 +763,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("tc_arrows_unmark", Some(Shortcuts), Child),
     // 1.9 input/global
     p("shell_clip_panel", Some(ShortcutsGlobal), Top),
+    p("clip_keep_pins", Some(ShortcutsGlobal), Child),
     // (new in M33, design 6.11: group "As the Windows shell")
     p("dock_leave_win_shift_s", Some(ShortcutsGlobal), Top),
     p("dock_leave_win_v", Some(ShortcutsGlobal), Top),
@@ -1348,6 +1356,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("tabs_fit_names", "Sekmeler adları kadar geniş", Shown::Switch),
     ("inactive_tab_style", "Etkin olmayan sekmeler", Shown::Name),
     ("tabs_reach_top", "Pencere büyükken sekmeler ekranın üst kenarına kadar", Shown::Switch),
+    ("tab_wheel_switch", "Geniş pencerelerde fare tekerleğiyle sekme değiştir", Shown::Switch),
     ("dual_pane_close", "Çift bölme kapanınca kapanan bölme", Shown::Name),
     ("dual_pane_new_tabs", "Yeni sekmeleri çift bölmeyle aç", Shown::Switch),
     ("dual_pane_paths", "Çift bölmede her bölmenin yolu", Shown::Switch),
@@ -1363,6 +1372,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("compact_items", "Sıkışık öğeler", Shown::Switch),
     ("heatmap", "Son değişiklikler ısı haritası", Shown::Switch),
     ("heatmap_style", "Isı haritası stili", Shown::Name),
+    ("heatmap_date", "Isı haritası tarihi", Shown::Name),
     ("hide_shortcut_arrows", "Kısayol oklarını gizle", Shown::Switch),
     ("hide_shortcut_extensions", "Kısayol uzantılarını gizle", Shown::Switch),
     ("list_thumbnails", "Liste düzeninde de", Shown::Switch),
@@ -1474,6 +1484,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("menu_windows_icons", "Windows'un simgeleri: menülerde", Shown::Switch),
     ("show_flatten", "Düzleştirme seçeneğini göster", Shown::Switch),
     ("shell_clip_panel", "Win+V ile rustyfiles pano geçmişini aç", Shown::Switch),
+    ("clip_keep_pins", "Sabitlenenler yeniden başlatınca da kalsın", Shown::Switch),
     ("emoji_panel", "Win+. ile rustyfiles emoji panelini aç", Shown::Switch),
     ("emoji_panel_stay_open", "Emoji ekledikten sonra paneli açık tut", Shown::Switch),
     ("palette_folder_history", "Komut paletinde geçmiş klasörleri göster", Shown::Switch),
@@ -1598,7 +1609,7 @@ pub(crate) fn reset_lines(s: &Settings, changed: &[&'static str], page: &str) ->
             Shown::Flipped => switch(f).map(|(now, default)| (words(!now), words(!default))),
         };
         // (a label is a Turkish source; the Dock's titles above are shown texts already)
-        lines.push((change_line(crate::i18n::t(title), values), 1));
+        lines.push((change_line(&crate::settings_keys::title_now(crate::i18n::t(title), s), values), 1));
     }
     let kept = lines.len().min(RESET_LINES);
     let more = lines[kept..].iter().map(|(_, n)| n).sum::<usize>() + unnamed;
@@ -1885,6 +1896,10 @@ impl Knob {
             let s = Settings { tips_off: !d.tips_off, ..Default::default() };
             let lines = reset_lines(&s, &changed_on(&s, Sub::GeneralStartup), "Yardım ve ipuçları");
             assert_eq!(lines, [format!("Öneriler: {} → {}", word(!s.tips_off), word(!d.tips_off))]);
+            // a label that names a key names the one its command has now (issue 6326)
+            let mut s = Settings { show_toolbar: !d.show_toolbar, ..Default::default() };
+            s.keybindings.record("ctrl-f8", "ToggleToolbar");
+            assert_eq!(reset_lines(&s, &["show_toolbar"], "Araç çubuğu"), [format!("Araç çubuğunu göster (Ctrl+F8): {} → {}", word(s.show_toolbar), word(d.show_toolbar))]);
             // two fields of one row: one line, by the label alone
             let s = Settings { decimal_sizes: !d.decimal_sizes, binary_prefixes: !d.binary_prefixes, ..Default::default() };
             assert_eq!(reset_lines(&s, &changed_on(&s, Sub::GeneralLanguage), "Dil"), ["Boyut biçimi"]);

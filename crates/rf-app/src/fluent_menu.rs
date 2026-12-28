@@ -190,15 +190,23 @@ pub struct Quick {
     pub run: Run,
     /// Its access key (lower case): pressed while the menu is open it runs the button, as the letter of Explorer's row does.
     pub key: Option<char>,
+    /// The built-in shortcut in its tip, "" without one: the tip says the keys the command has now (issue 6326).
+    pub keys: &'static str,
 }
 
 impl Quick {
     pub fn new(icon: L, tip: impl Into<SharedString>, enabled: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { icon, tip: tip.into(), enabled, run: Rc::new(run), key: None }
+        Self { icon, tip: tip.into(), enabled, run: Rc::new(run), key: None, keys: "" }
     }
 
     pub fn key(mut self, key: char) -> Self {
         self.key = Some(key);
+        self
+    }
+
+    /// The built-in shortcut its tip ends with, as the command's row in Settings has it.
+    pub fn keys(mut self, keys: &'static str) -> Self {
+        self.keys = keys;
         self
     }
 }
@@ -210,6 +218,14 @@ fn split_tip(tip: &str) -> (String, Option<String>) {
         Some((name, key)) if key.ends_with(')') => (name.to_string(), Some(key.trim_end_matches(')').to_string())),
         _ => (tip.to_string(), None),
     }
+}
+
+/// Puts the keys a command has now into the quick buttons' tips. `current` gives the tip for (the tip, its built-in keys).
+fn quick_with_current_keys(mut menu: Menu, current: impl Fn(&str, &'static str) -> String) -> Menu {
+    for q in menu.quick.iter_mut().filter(|q| !q.keys.is_empty()) {
+        q.tip = current(&q.tip, q.keys).into();
+    }
+    menu
 }
 
 /// The quick buttons as ordinary rows at the top of the menu, a separator under them (`MenuPrefs::quick_as_rows`): the row of icons
@@ -466,6 +482,7 @@ fn show_ex(
     let surface = theme::popup(cx, auto_liquid.unwrap_or(palette.liquid), explorer_context);
     let restore = window.focused(cx);
     let main = window.window_handle();
+    let menu = quick_with_current_keys(menu, |tip, keys| crate::keymap_editor::current_tip(tip, keys, cx));
     let menu = if cx.global::<crate::settings::Settings>().menu.quick_as_rows { quick_into_rows(menu) } else { menu };
     let view = cx.new(|cx| MenuView {
         back_on_left: false,
@@ -706,6 +723,34 @@ pub(crate) fn observe_lost<T: 'static>(window: &mut Window, cx: &mut Context<T>,
     })
 }
 
+/// Ends the active look `owner` kept while a pop-up of ours had the keyboard. Windows told the window that it is not the active one
+/// when the pop-up opened, and that was passed over; it does not say so again when the pop-up goes because another program came to
+/// the front, and the window kept its active title bar and material behind that program.
+pub(crate) fn end_active_look(owner: AnyWindowHandle, cx: &mut App) {
+    use std::sync::atomic::Ordering::Relaxed;
+    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, Relaxed);
+    cx.spawn(async move |cx| {
+        // (not at once: a pop-up that was closed by a key or a command gives the front back to its window just after this, and none is
+        // in front for a moment while a click elsewhere brings its window there)
+        for _ in 0..5 {
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+            // another pop-up is open: its own end decides
+            if gpui_platform_windows::KEEP_ACTIVE_LOOK.load(Relaxed) {
+                return;
+            }
+            let front = rf_win::window::foreground();
+            if front != 0 {
+                let hwnd = cx.update(|cx| owner.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0));
+                if hwnd != 0 && hwnd != front {
+                    rf_win::window::look_inactive(hwnd);
+                }
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
 #[cfg(not(windows))]
 fn front_is_ours() -> bool {
     true
@@ -816,7 +861,7 @@ fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
         window.refresh();
         return;
     }
-    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    end_active_look(h.main, cx);
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
     // after the current update: a window can't be removed while it is the one being updated
     cx.defer(move |cx| {
@@ -881,7 +926,7 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
     let before: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
     let passive = h.passive;
     cx.set_global(Host(None));
-    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    end_active_look(h.main, cx);
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
     let main = h.main;
     let restore = h.restore;
@@ -1634,11 +1679,19 @@ impl MenuView {
                         return;
                     }
                 }
+                // nor has a button: the first letter of a name marks its row, and Enter runs it (issue 6470)
+                let hit = match hit {
+                    MnemonicMatch::None => {
+                        candidates.into_iter().flatten().find_map(|ch| first_letter_match(items, cur, ch)).map_or(MnemonicMatch::None, MnemonicMatch::Highlight)
+                    }
+                    hit => hit,
+                };
                 match hit {
                     MnemonicMatch::None => return,
                     MnemonicMatch::Activate(ix) => self.activate_as(lv, ix, true, window, cx),
                     MnemonicMatch::Highlight(ix) => {
                         self.hl = Some((lv, ix));
+                        self.scroll_of(lv).scroll_to_item(ix + usize::from(self.surface.glass()));
                         cx.notify();
                     }
                 }
@@ -2185,9 +2238,10 @@ impl MenuView {
         }
         // a level taller than the screen scrolls, and shows that it does (issue 175: "the context menu often gets cut off")
         let body: AnyElement = if scroll {
+            // (the rows end before the scrollbar, which lies over the list's edge: it touched the shortcuts)
             div()
                 .relative()
-                .child(list)
+                .child(list.pr(px(8.)))
                 .child(Scrollbar::vertical(("menu-scrollbar", lv), &handle, ScrollbarMode::Always))
                 .into_any_element()
         } else {
@@ -2293,6 +2347,17 @@ fn mnemonic_candidates(key: &str, key_char: Option<&str>, ctrl: bool, platform: 
     }
 }
 
+/// The next selectable row whose name begins with `ch`, for a letter that is no row's own ("Python script(&1)" with P, issue 6470).
+/// The caller only marks it: a letter that did nothing before must not run "Delete" by surprise.
+fn first_letter_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Option<usize> {
+    let begins = |item: &Item| match item {
+        Item::Action { enabled: true, label, .. } | Item::Sub { label, .. } => label.chars().find(|c| c.is_alphanumeric()).and_then(|c| c.to_lowercase().next()) == Some(ch),
+        _ => false,
+    };
+    let rows = || items.iter().enumerate().filter(|(_, item)| begins(item)).map(|(ix, _)| ix);
+    rows().find(|&ix| current_hl.is_some_and(|cur| ix > cur)).or_else(|| rows().next())
+}
+
 /// Matches `ch` against selectable items in one menu level, starting after `current_hl` when cycling duplicates.
 fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> MnemonicMatch {
     let mut matches = Vec::new();
@@ -2315,7 +2380,7 @@ fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Mnemon
 
 #[cfg(test)]
 mod tests {
-    use super::{AfterClose, Capsule, Item, Menu, MenuIcon, Quick, quick_into_rows, split_tip, MnemonicMatch, after_close, capsule_target, expand_sides, level_height, level_scrolls, menu_put_away, mnemonic_candidates, mnemonic_match, popup_height, should_reactivate_menu_owner, without_stray_separators};
+    use super::{AfterClose, Capsule, Item, Menu, MenuIcon, Quick, quick_into_rows, quick_with_current_keys, split_tip, MnemonicMatch, after_close, capsule_target, expand_sides, first_letter_match, level_height, level_scrolls, menu_put_away, mnemonic_candidates, mnemonic_match, popup_height, should_reactivate_menu_owner, without_stray_separators};
 
     #[cfg(windows)]
     #[test]
@@ -2431,6 +2496,28 @@ mod tests {
         assert!(matches!(out.items[2], Item::Separator));
     }
 
+    /// Issue 6326: Copy's button said Ctrl+C after the command was given another key.
+    #[test]
+    fn the_quick_buttons_name_the_keys_their_commands_have_now() {
+        let menu = Menu {
+            quick: vec![
+                Quick::new(super::L::Copy, "Copy  (Ctrl+C)", true, |_, _| {}).keys("Ctrl+C"),
+                Quick::new(super::L::Scissors, "Cut  (Ctrl+X)", true, |_, _| {}).keys("Ctrl+X"),
+                Quick::new(super::L::Share2, "Share", true, |_, _| {}),
+            ],
+            items: rows(1, 0),
+        };
+        // (Copy moved to F9, Cut's shortcut taken away)
+        let menu = quick_with_current_keys(menu, |_, keys| if keys == "Ctrl+C" { "Copy  (F9)".into() } else { "Cut".into() });
+        assert_eq!(menu.quick.iter().map(|q| q.tip.as_ref()).collect::<Vec<_>>(), ["Copy  (F9)", "Cut", "Share"]);
+        // and so do the rows they become
+        let hints: Vec<Option<String>> = quick_into_rows(menu).items.iter().filter_map(|i| match i {
+            Item::Action { hint, .. } => Some(hint.as_ref().map(|h| h.to_string())),
+            _ => None,
+        }).take(3).collect();
+        assert_eq!(hints, [Some("F9".to_string()), None, None]);
+    }
+
     #[test]
     fn the_classic_menu_keeps_its_measures() {
         let m = metrics(false);
@@ -2507,6 +2594,23 @@ mod tests {
         assert_eq!(mnemonic_match(&items, None, 'z'), MnemonicMatch::Highlight(4));
         assert_eq!(mnemonic_match(&items, Some(4), 'z'), MnemonicMatch::Highlight(5));
         assert_eq!(mnemonic_match(&items, Some(5), 'z'), MnemonicMatch::Highlight(4));
+    }
+
+    /// Issue 6470: "Python 脚本(&1)" is found by P too. The rows are walked in turn, a greyed one and a separator are passed over.
+    #[test]
+    fn a_letter_no_row_has_as_its_own_finds_the_names_that_begin_with_it() {
+        let items = vec![
+            Item::action("Python 脚本(1)", MenuIcon::None, |_, _| {}).mnemonic(Some('1')),
+            Item::Separator,
+            Item::action("Paste", MenuIcon::None, |_, _| {}).enabled(false),
+            Item::sub("PowerShell", MenuIcon::None, vec![]),
+            Item::action("脚本", MenuIcon::None, |_, _| {}),
+        ];
+        assert_eq!(first_letter_match(&items, None, 'p'), Some(0));
+        assert_eq!(first_letter_match(&items, Some(0), 'p'), Some(3));
+        assert_eq!(first_letter_match(&items, Some(3), 'p'), Some(0));
+        assert_eq!(first_letter_match(&items, None, '脚'), Some(4));
+        assert_eq!(first_letter_match(&items, None, 's'), None);
     }
 
     #[test]

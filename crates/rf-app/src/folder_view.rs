@@ -19,6 +19,7 @@ use rf_ui::{Icon, IconName as L, tokens::icon};
 use rf_ui::input::InputState;
 use gpui::*;
 use rf_core::entry::Filter;
+use rf_core::history::is_library_file;
 use rf_core::{Entry, History, Location, SortDir, SortKey, SortSpec, SortThen, format};
 use rf_ui::size::{RenameSize, rename_frame, row_rename_frame};
 use rf_ui::tokens::input::RENAME_SLOT;
@@ -93,12 +94,18 @@ impl RenameInput {
         self.state().update(cx, |s, _| s.set_context_menu_enabled(enabled));
     }
 
-    fn render_single(&self, size: RenameSize, lift: Pixels) -> AnyElement {
+    fn render_single(&self, size: RenameSize) -> AnyElement {
         match self {
-            Self::Single(inp) => {
-                let field = size.single(crate::text_menu::input(inp).appearance(false)).mt(-lift);
-                field.into_any_element()
-            }
+            Self::Single(inp) => size.single(crate::text_menu::input(inp).appearance(false)).into_any_element(),
+            Self::Multi(inp) => rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, size, None, px(0.)).into_any_element(),
+        }
+    }
+
+    /// The field over a name that is centred in its row, `line` being the line height the row draws the name with. `lift` is only for
+    /// a tile's box, which stands here when the layout was changed while it was open.
+    fn render_in_row(&self, size: RenameSize, line: DefiniteLength, lift: Pixels) -> AnyElement {
+        match self {
+            Self::Single(inp) => size.in_row(crate::text_menu::input(inp).appearance(false), line).into_any_element(),
             Self::Multi(inp) => rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, size, None, lift).into_any_element(),
         }
     }
@@ -658,10 +665,17 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// An entry's heatmap tint (see [`heat_fill`]): by the later of its modified and created times, as a downloaded or copied file
-/// keeps the date it was modified at its source and only its creation tells when it arrived here.
+/// The timestamp the heatmap and File age column use for `e` (issue 6503).
+fn heat_time(e: &Entry, date: crate::settings::HeatDate) -> i64 {
+    match date {
+        crate::settings::HeatDate::Latest => e.modified_ms.max(e.created_ms),
+        crate::settings::HeatDate::Modified => e.modified_ms,
+    }
+}
+
+/// An entry's heatmap tint (see [`heat_fill`]): by the chosen date (`heatmap_date`).
 fn entry_heat(e: &Entry, now: i64, dark: bool) -> Option<Hsla> {
-    heat_fill(e.modified_ms.max(e.created_ms), now, dark)
+    heat_fill(heat_time(e, crate::settings::heatmap_date()), now, dark)
 }
 
 /// One line of the GROUPED Grid (issue 130: "grouping is only drawn in the Details view"). The list draws lines of one height,
@@ -1760,6 +1774,9 @@ enum Msg {
     /// Where new items of the library being listed go (its file, the folder): known once the library is read, which the places do not
     /// do for a sidebar that shows no libraries.
     LibrarySave(PathBuf, PathBuf),
+    /// Linux: an unmounted block device (`/dev/...`) was mounted at this real mount point.
+    #[cfg(target_os = "linux")]
+    Mounted(PathBuf),
     Done(Result<usize, String>),
 }
 
@@ -3298,6 +3315,7 @@ impl FolderView {
     /// Keeps where the list stands in the folder it shows now, for a Back or an Up that returns to it (`scroll_memory`).
     fn remember_scroll(&mut self) {
         const KEPT: usize = 64;
+        self.keep_list_as_column();
         let Some(path) = self.location().path().map(Path::to_path_buf) else { return };
         self.fold_memory.keep(&path, self.group, &self.collapsed);
         let y = self.scroll.0.borrow().base_handle.offset().y;
@@ -3492,6 +3510,42 @@ impl FolderView {
         self.column_reads.forget(dir);
     }
 
+    /// What a side column leaves out of its folder: what the list leaves out, but for the words and the picks of its filter.
+    fn column_filter(&self) -> Filter {
+        Filter {
+            show_hidden: self.filter.show_hidden,
+            show_system: self.filter.show_system,
+            dot_hidden: self.filter.dot_hidden,
+            hide_names: self.filter.hide_names.clone(),
+            patterns: self.filter.patterns.clone(),
+            folders_only: self.filter.folders_only,
+            ..Default::default()
+        }
+    }
+
+    /// The list's folder is about to be left: its rows are kept for the side column it becomes. WHY (issue 6507, a video: "the columns
+    /// briefly flicker or blink"): that column was read from the disk again and stood empty until the answer came.
+    fn keep_list_as_column(&mut self) {
+        if self.view_mode != ViewMode::Columns || self.loading || self.error.is_some() || self.entries.len() > KEPT_COLUMN_MOST {
+            return;
+        }
+        let Location::Path(dir) = self.location() else { return };
+        let (dir, filter, sort) = (dir.clone(), self.column_filter(), self.sort);
+        let shown = filter.prepare();
+        let mut rows: Vec<Entry> = self.entries.iter().filter(|e| shown.accepts(e)).cloned().collect();
+        rows.sort_by(|a, b| sort.compare(a, b));
+        self.column_reads.forget(&dir);
+        self.column_cache.insert(dir, Arc::new(rows));
+    }
+
+    /// The rows a side column showed of the list's folder, while the list itself is still being read and has none.
+    fn rows_until_read(&self) -> Option<Arc<Vec<Entry>>> {
+        if self.view_mode != ViewMode::Columns || !self.loading || !self.visible.is_empty() {
+            return None;
+        }
+        self.column_cache.get(self.current_dir()?.as_path()).filter(|rows| !rows.is_empty()).cloned()
+    }
+
     fn ensure_column(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         // (listed with other types or another order: everything is listed again)
         let now = (self.filter.patterns.clone(), self.filter.folders_only, self.sort);
@@ -3512,15 +3566,7 @@ impl FolderView {
         // app's Open window in Columns, "Programs" chosen as the type): a side column listed every file in the default order, and
         // the moment one of its files was clicked it became the current column, lost every file of another type and took the list's
         // order, so its content jumped under the pointer.
-        let shown = Filter {
-            show_hidden: self.filter.show_hidden,
-            show_system: self.filter.show_system,
-            dot_hidden: self.filter.dot_hidden,
-            hide_names: self.filter.hide_names.clone(),
-            patterns: self.filter.patterns.clone(),
-            folders_only: self.filter.folders_only,
-            ..Default::default()
-        };
+        let shown = self.column_filter();
         let spec = self.column_sort(&dir, cx);
         let d2 = dir.clone();
         let work = cx.background_spawn(async move {
@@ -3534,7 +3580,7 @@ impl FolderView {
                     }
                 }
                 None => {
-                    let _ = rf_win::list_dir(&d2, 4096, &|| false, &mut |b| v.extend(b));
+                    let _ = rf_win::list_dir(&d2, SIDE_COLUMN_BATCH, &|| false, &mut |b| v.extend(b));
                 }
             }
             let shown = shown.prepare();
@@ -3542,6 +3588,16 @@ impl FolderView {
             v.sort_by(|a, b| spec.compare(a, b));
             v
         });
+        let slow = dir.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLOW_LOAD).await;
+            let _ = this.update(cx, |t, cx| {
+                if t.column_reads.is_slow(&slow) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let v = work.await;
             let _ = this.update(cx, |t, cx| {
@@ -3604,7 +3660,7 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(inp.render_single(RenameSize::label(list_text), px(RENAME_TEXT_LIFT)))
+                    .child(inp.render_in_row(RenameSize::label(list_text), phi(), px(TILE_RENAME_LIFT)))
                     .into_any_element(),
                 None => div()
                     .flex_1()
@@ -3796,11 +3852,17 @@ impl FolderView {
                     }
                 }
             }
-            strip = strip.child(static_column(("col-anc", k).into(), dir.clone(), list, width, Some(on_path), Some(handle), p, entity.clone()))
+            strip = strip.child(static_column(("col-anc", k).into(), dir.clone(), list, self.column_reads.is_slow(&dir), width, Some(on_path), Some(handle), p, entity.clone()))
                 .child(self.folder_divider(dir, width, k, p, cx));
         }
         let count = self.visible.len();
-        strip = strip.child(
+        // (the folder just opened was a side column: its rows stay until the list has its own, issue 6507)
+        let until_read = self.rows_until_read().zip(cur.clone()).map(|(rows, dir)| {
+            let width = self.active_column_width();
+            let handle = self.col_scrolls.entry(dir.clone()).or_insert_with(UniformListScrollHandle::new).clone();
+            static_column("col-next".into(), dir, Some(rows), false, width, None, Some(handle), p, entity.clone()).into_any_element()
+        });
+        strip = strip.child(if let Some(column) = until_read { column } else {
             div()
                 .w(self.active_column_width() - if cur.is_some() { DIVIDER_W } else { px(0.) })
                 .flex_shrink_0()
@@ -3815,8 +3877,9 @@ impl FolderView {
                         .p_1(),
                 )
                 // the thin scrollbar of the other layouts (issue 560)
-                .when(count > 0, |d| d.child(Scrollbar::list("col-cur-scrollbar", &self.scroll, scrollbar_mode()))),
-        );
+                .when(count > 0, |d| d.child(Scrollbar::list("col-cur-scrollbar", &self.scroll, scrollbar_mode())))
+                .into_any_element()
+        });
         if let Some(dir) = cur {
             strip = strip.child(self.folder_divider(dir, self.active_column_width(), current_index, p, cx));
         }
@@ -3825,7 +3888,7 @@ impl FolderView {
             let list = self.column_cache.get(&nd).cloned();
             // (its scroll position is kept too: a click in it makes it the list's column, which starts where it stood)
             let handle = self.col_scrolls.entry(nd.clone()).or_insert_with(UniformListScrollHandle::new).clone();
-            strip = strip.child(static_column("col-next".into(), nd.clone(), list, width, None, Some(handle), p, entity))
+            strip = strip.child(static_column("col-next".into(), nd.clone(), list, self.column_reads.is_slow(&nd), width, None, Some(handle), p, entity))
                 .child(self.folder_divider(nd, width, current_index + 1, p, cx));
         }
         // the columns pass the window's width with no bar to scroll through them (issue 3572). Hover reveals it as well as scrolling:
@@ -3864,6 +3927,13 @@ impl FolderView {
         self._bin_sub = Some(cx.observe(&rv, |_, _, cx| cx.notify()));
         self.recycle = Some(rv.clone());
         rv
+    }
+
+    pub(crate) fn bin_settings_dialog(&self, cx: &App) -> Option<Entity<crate::recycle_settings_view::BinSettingsDialog>> {
+        match (self.location(), &self.recycle) {
+            (Location::RecycleBin, Some(bin)) => bin.read(cx).settings_dialog(),
+            _ => None,
+        }
     }
 
     /// An arrow key while the Recycle Bin page is shown (issue 4440): the bin page moves its own selection. The page
@@ -4323,7 +4393,8 @@ impl FolderView {
         // button it stayed on the screen over the other folder (Discord, 2026-12-10)
         crate::hover_tip::dismiss(cx);
         // every folder landed on (navigating, Back/Forward, a refresh) is remembered for the palette's folder search
-        if self.location().cloud_address().is_none() {
+        let is_unmounted_dev = cfg!(target_os = "linux") && self.location().path().is_some_and(|p| p.starts_with("/dev/"));
+        if self.location().cloud_address().is_none() && !is_unmounted_dev {
             crate::folder_history::record(self.location());
         }
         // (Home lists the recent items, which the places read later in a start that opens a folder: see `Places::first_recent`)
@@ -5153,20 +5224,29 @@ impl FolderView {
                             .iter()
                             .filter(|d| rf_core::entry::fold_case(&d.name) == name || rf_core::entry::fold_case(&crate::i18n::td(&d.name)) == name)
                             .flat_map(|d| store.paths_with(d.id))
-                            .filter(|p| p.starts_with(&root))
                             .collect()
                     };
-                    let all = || -> Vec<PathBuf> { store.defs.iter().flat_map(|d| store.paths_with(d.id)).filter(|p| p.starts_with(&root)).collect() };
+                    let all = || -> Vec<PathBuf> { store.defs.iter().flat_map(|d| store.paths_with(d.id)).collect() };
                     crate::tags::eval_query(&crate::tags::parse_query(expr), &with, &all)
                 })
             };
             std::thread::Builder::new()
                 .name("rf-search".into())
                 .spawn(move || {
+                    // a library is searched in each of its folders
+                    let roots = if is_library_file(&root) {
+                        let Some(lib) = rf_win::libraries::load(&root) else {
+                            let _ = tx.unbounded_send(Msg::Done(Err("Kütüphane açılamadı".into())));
+                            return;
+                        };
+                        separate_folders(lib.folders)
+                    } else {
+                        vec![root.clone()]
+                    };
                     if let Some(paths) = tag_paths {
                         let mut es = Vec::new();
                         let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
-                        for p in paths {
+                        for p in paths.into_iter().filter(|p| roots.iter().any(|r| p.starts_with(r))) {
                             #[cfg(windows)]
                             use std::os::windows::fs::MetadataExt;
                             let Ok(m) = std::fs::metadata(&p) else { continue };
@@ -5200,131 +5280,20 @@ impl FolderView {
                         let _ = tx.unbounded_send(Msg::Done(r.map_err(|e| format!("{e:#}"))));
                         return;
                     }
-                    // 1. our name index (milliseconds) when it covers this folder
-                    let glob = query.contains(['*', '?']);
-                    // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
-                    // works in every folder. Windows' search (step 2) gets the text as typed: it has its own "kind:".
-                    let own = crate::search_kinds::expand(&query);
-                    let mut seen: Option<std::collections::HashSet<String>> = None;
-                    let mut found = 0usize;
-                    let t_index = std::time::Instant::now();
-                    let _ = tx.unbounded_send(Msg::Stage(SearchStage::Index));
-                    // No folder (a search started on Home, issue 377): every drive our name index covers, and only that (there is no
-                    // folder to ask Windows' search about or to walk).
-                    if root.as_os_str().is_empty() {
-                        let mut paths = Vec::new();
-                        for (drive, state, _, _) in rf_win::indexer::status() {
-                            if state == rf_win::indexer::State::Ready
-                                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, max_results.saturating_sub(paths.len()))
-                            {
-                                paths.extend(found);
-                            }
+                    let (mut total, mut last_err) = (0usize, None);
+                    for root in &roots {
+                        let room = max_results.saturating_sub(total);
+                        if room == 0 {
+                            break;
                         }
-                        let n = send_index_hits(&paths, &tx, &cancel);
-                        log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
-                        let _ = tx.unbounded_send(Msg::Done(Ok(n)));
-                        return;
-                    }
-                    // (Windows Search gave up on: the walk keeps saying so)
-                    let mut windows_silent = false;
-                    if let Some(paths) = rf_win::indexer::search(&own, &root, include_hidden, max_results) {
-                        let looked_up = t_index.elapsed();
-                        found = send_index_hits(&paths, &tx, &cancel);
-                        log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
-                        seen = Some(paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
-                    }
-                    // 2. Windows Search (names + contents + AQS) where the folder is indexed: with
-                    //    our index, only what it adds (matches inside files)
-                    // (both asked of Windows' search service, which can hang where it is broken or switched off: issue 67, "it just
-                    // says loading": each answer is waited for only so long, then the disk is walked as where nothing is indexed)
-                    let indexed = use_index && !glob && {
-                        let r = root.clone();
-                        within(Duration::from_secs(3), move || rf_win::wsearch::is_indexed(&r)).unwrap_or_else(|| {
-                            log::warn!("search: Windows Search did not say in 3 s whether {} is indexed; walking instead", root.display());
-                            false
-                        })
-                    };
-                    if indexed {
-                        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Windows));
-                        let tx2 = tx.clone();
-                        let seen2 = seen.clone();
-                        let (root2, query2, cancel2) = (root.clone(), query.clone(), cancel.clone());
-                        // its own stop, so that a search that gives nothing for long can be left
-                        let given_up = Arc::new(AtomicBool::new(false));
-                        let given_up2 = given_up.clone();
-                        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        let delivered2 = delivered.clone();
-                        let (done_tx, done_rx) = std::sync::mpsc::channel();
-                        let _ = std::thread::Builder::new().name("rf-wsearch".into()).spawn(move || {
-                            let stop = || cancel2.load(Ordering::Relaxed) || given_up2.load(Ordering::Relaxed);
-                            let r = rf_win::wsearch::search(&root2, &query2, max_results, &stop, &mut |hits| {
-                                delivered2.fetch_add(hits.len().max(1), Ordering::Relaxed);
-                                let mut es = Vec::with_capacity(hits.len());
-                                let mut ps = Vec::with_capacity(hits.len());
-                                for h in hits {
-                                    if !include_hidden && h.entry.is_hidden() {
-                                        continue;
-                                    }
-                                    if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
-                                        continue;
-                                    }
-                                    let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
-                                    ps.push(parent);
-                                    es.push(h.entry);
-                                }
-                                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                            });
-                            let _ = done_tx.send(r.map(|n| n as usize).map_err(|e| format!("{e:#}")));
-                        });
-                        let started = std::time::Instant::now();
-                        let r = loop {
-                            match done_rx.recv_timeout(Duration::from_millis(250)) {
-                                Ok(r) => break Some(r),
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Some(Err("the Windows Search thread ended".into())),
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            }
-                            if cancel.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            if delivered.load(Ordering::Relaxed) == 0 && started.elapsed() >= WSEARCH_SILENCE {
-                                given_up.store(true, Ordering::Relaxed);
-                                let _ = tx.unbounded_send(Msg::Stage(SearchStage::WindowsSilent));
-                                windows_silent = true;
-                                log::warn!("search: Windows Search gave nothing for \"{query}\" in {} s; walking instead", WSEARCH_SILENCE.as_secs());
-                                break None;
-                            }
-                        };
-                        match r {
-                            Some(Ok(n)) => {
-                                let _ = tx.unbounded_send(Msg::Done(Ok(n + found)));
-                                return;
-                            }
-                            Some(Err(e)) if seen.is_none() => log::warn!("index search failed, walking instead: {e}"),
-                            Some(Err(e)) => log::warn!("Windows Search failed: {e}"),
-                            None => {}
+                        match search_under(root, &query, include_hidden, use_index, room, &tx, &cancel) {
+                            Some(Ok(n)) => total += n,
+                            Some(Err(e)) => last_err = Some(e),
+                            None => return,
                         }
                     }
-                    if seen.is_some() {
-                        let _ = tx.unbounded_send(Msg::Done(Ok(found)));
-                        return;
-                    }
-                    // 3. walking the disk
-                    if !windows_silent {
-                        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
-                    }
-                    let q = rf_win::search::SearchQuery { root, pattern: own, include_hidden, max_results };
-                    let tx2 = tx.clone();
-                    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
-                        let mut es = Vec::with_capacity(hits.len());
-                        let mut ps = Vec::with_capacity(hits.len());
-                        for h in hits {
-                            let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
-                            ps.push(parent);
-                            es.push(h.entry);
-                        }
-                        let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                    });
-                    let _ = tx.unbounded_send(Msg::Done(r.map(|s| s.hits as usize).map_err(|e| e.to_string())));
+                    // (a folder that cannot be read does not hide what the library's others have)
+                    let _ = tx.unbounded_send(Msg::Done(if total == 0 { last_err.map_or(Ok(0), Err) } else { Ok(total) }));
                 })
                 .ok();
         } else {
@@ -5352,18 +5321,39 @@ impl FolderView {
                             all.extend(b.iter().cloned());
                             let _ = tx2.unbounded_send(Msg::Batch(b));
                         }),
-                        None => rf_win::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
-                            // A soft reload keeps showing the previous listing until Done.
-                            // Build its replacement once and hand it over after sorting.
-                            if soft {
-                                deferred = true;
-                                all.extend(b);
+                        None => {
+                            #[cfg(target_os = "linux")]
+                            let list_path = if path.starts_with("/dev/") && !path.is_dir() {
+                                match rf_win::drives::mount(&path) {
+                                    Ok(Some(at)) => {
+                                        let _ = tx2.unbounded_send(Msg::Mounted(at.clone()));
+                                        at
+                                    }
+                                    Ok(None) => path.clone(),
+                                    Err(e) => {
+                                        log::warn!("mount {}: {e:#}", path.display());
+                                        let _ = tx.unbounded_send(Msg::Done(Err(rf_win::ListError::NotReady.to_string())));
+                                        return;
+                                    }
+                                }
                             } else {
-                                all.extend(b.iter().cloned());
-                                let _ = tx2.unbounded_send(Msg::Batch(b));
-                            }
-                        })
-                        .map_err(|e| e.to_string()),
+                                path.clone()
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let list_path = path.clone();
+                            rf_win::list_dir(&list_path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                // A soft reload keeps showing the previous listing until Done.
+                                // Build its replacement once and hand it over after sorting.
+                                if soft {
+                                    deferred = true;
+                                    all.extend(b);
+                                } else {
+                                    all.extend(b.iter().cloned());
+                                    let _ = tx2.unbounded_send(Msg::Batch(b));
+                                }
+                            })
+                            .map_err(|e| e.to_string())
+                        }
                     },
                 };
                 // A network folder refused for want of a sign in (issue 2294 and issue 2587 for an admin share): Windows shows its
@@ -5464,6 +5454,14 @@ impl FolderView {
                     self.shell_items.extend(items);
                 }
                 Msg::ShellName(n) => self.shell_title = Some(n),
+                #[cfg(target_os = "linux")]
+                Msg::Mounted(at) => {
+                    self.history.replace_current(Location::Path(at));
+                    crate::folder_history::record(self.location());
+                    self.start_watch(cx);
+                    self.places.update(cx, |p, cx| p.refresh(cx));
+                    cx.notify();
+                }
                 Msg::ShellTrail(t) => self.shell_trail = t,
                 Msg::ShellAddress(a) => self.shell_address = Some(a),
                 Msg::Stage(s) => self.search_stage = Some(s),
@@ -5746,6 +5744,12 @@ impl FolderView {
                     }
                 }
                 Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::ShellAddress(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
+                #[cfg(target_os = "linux")]
+                Msg::Mounted(at) => {
+                    self.history.replace_current(Location::Path(at));
+                    self.start_watch(cx);
+                    self.places.update(cx, |p, cx| p.refresh(cx));
+                }
                 // A server that does not answer has not become an empty folder: the hard load says what is wrong, or asks for the
                 // password, as it did when a paste read the folder again itself (issue 3412).
                 Msg::Done(Err(_)) if self.location().path().is_some_and(|p| rf_win::ftp::is_remote(p)) => {
@@ -5846,8 +5850,19 @@ impl FolderView {
     fn swap_in(&mut self, new_entries: Vec<Entry>, view: Option<View>, sorted: Option<Vec<u32>>, patched: Option<(&[u32], usize)>, cx: &mut Context<Self>) {
         let (was_selected, applying) = (self.selected.len(), Instant::now());
         let old_selected: Vec<u32> = if patched.is_some() { self.selected.iter().copied().collect() } else { Vec::new() };
-        let selected_names: HashSet<Arc<str>> =
-            self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
+        // For patched updates, `patch_entries` guarantees any name placed into `kept..new_entries.len()` had its previous index
+        // marked `u32::MAX` in `remap`, so only those replaced selected indices need hashing (and pure deletions need none).
+        let selected_names: HashSet<Arc<str>> = match patched {
+            Some((_, kept)) if kept == new_entries.len() => HashSet::new(),
+            Some((remap, _)) => self
+                .selected
+                .iter()
+                .copied()
+                .filter(|&i| remap.get(i as usize).copied() == Some(u32::MAX))
+                .map(|i| self.entries[i as usize].name.clone())
+                .collect(),
+            None => self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect(),
+        };
         let old_cursor = self.cursor;
         let old_anchor = self.anchor;
         let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
@@ -5991,7 +6006,7 @@ impl FolderView {
             };
             match self.filter.picks.tagged_paths() {
                 Some(paths) => {
-                    let tagged = |i: u32| self.entries[i as usize].is_dir() || self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)));
+                    let tagged = |i: u32| self.entries[i as usize].is_dir() || self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged);
                     view_of_kept(&self.entries, view.sorted, Some(&tagged), &self.filter, self.sort, self.sort_then, self.group, extra)
                 }
                 None => view,
@@ -6685,13 +6700,14 @@ fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
             .filter_map(|(k, kind)| k.path().map(|p| (p, kind)))
             .collect()
     });
-    let lower = |q: &std::path::Path| q.to_string_lossy().to_lowercase();
+    // (compared as paths: the folders inside it are after a `\\` on Windows and after a `/` elsewhere)
+    let lower = |q: &std::path::Path| std::path::PathBuf::from(q.to_string_lossy().to_lowercase());
     let here = lower(p);
     paths.iter().find_map(|(root, kind)| {
         let r = lower(root);
         match kind {
             KnownKind::Downloads => (here == r).then_some(*kind),
-            KnownKind::Pictures => (here == r || here.starts_with(&format!("{r}\\"))).then_some(*kind),
+            KnownKind::Pictures => here.starts_with(&r).then_some(*kind),
         }
     })
 }
@@ -6876,13 +6892,18 @@ impl FolderView {
         }
     }
 
+    /// The place a search with this `root` was started from, for leaving it.
+    pub(crate) fn places_searched(&self, root: PathBuf, cx: &App) -> Location {
+        self.places.read(cx).searched(root)
+    }
+
     /// The search box while it is typed in: the results under `root` take the folder's place, and each further change takes the
     /// place of the one before, so Back leaves the search in one step. An empty `q` goes back to the folder.
     pub fn live_search(&mut self, root: PathBuf, q: String, cx: &mut Context<Self>) {
         let searching = matches!(self.location(), Location::Search { .. });
         let to = match q.is_empty() {
             false => Location::Search { root, query: q },
-            true if searching && !root.as_os_str().is_empty() => Location::Path(root),
+            true if searching && !root.as_os_str().is_empty() => self.places.read(cx).searched(root),
             true => return,
         };
         if *self.location() == to {
@@ -7037,7 +7058,7 @@ impl FolderView {
     }
 
     /// The keyboard came to the list with Tab (issue 38): the item it is on (else the first selected) is brought into view; with
-    /// nothing selected the first item is selected, so the move of the keyboard can be seen.
+    /// nothing selected the first item is selected, so the move of the keyboard can be seen ([`entered_at`]).
     pub(crate) fn keyboard_entered(&mut self, cx: &mut Context<Self>) {
         // the bin page keeps its own rows and selection (issue 4440): Tab lands there and not on this list
         if matches!(self.location(), Location::RecycleBin) {
@@ -7049,15 +7070,13 @@ impl FolderView {
             return;
         }
         let vi = self.cursor.filter(|&c| c < self.visible.len()).or_else(|| self.visible.iter().position(|ei| self.selected.contains(ei)));
-        let vi = match vi {
-            Some(vi) => vi,
-            None => {
-                self.select_only(0);
-                0
-            }
-        };
+        let (vi, select) = entered_at(vi, self.tc_on);
+        if select {
+            self.select_only(vi);
+        }
         self.cursor = Some(vi);
-        self.focus_walk = false;
+        // (with Total Commander's keys the cursor is on an item that need not be marked: its outline shows where it is)
+        self.focus_walk = self.tc_on;
         self.reveal_item(vi);
         cx.notify();
     }
@@ -7980,7 +7999,7 @@ impl FolderView {
         // (a folder's size for a card, and for a tile with the size line on)
         let card_dir_size: Option<String> = ((style == GridStyle::Cards || (style == GridStyle::Tiles && crate::settings::tile_size_line()))
             && self.entries[ei as usize].is_dir()
-            && !self.location().path().is_some_and(crate::archive_view::is_browsable_path))
+            && self.location().path().is_none_or(crate::archive_view::folder_has_size))
         .then(|| self.path_of(ei))
         .flatten()
         .and_then(|path| {
@@ -8370,8 +8389,11 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    // (that line is centered in the box, a row's name sits 1 px higher)
-                    .child(inp.render_single(RenameSize::label(list_text), px(if cards { RENAME_TEXT_LIFT - 1. } else { RENAME_TEXT_LIFT })));
+                    .child(if cards {
+                        inp.render_in_row(RenameSize::label(list_text), px(CARD_NAME_LINE).into(), px(TILE_RENAME_LIFT - 1.))
+                    } else {
+                        inp.render_in_row(RenameSize::label(list_text), phi(), px(TILE_RENAME_LIFT))
+                    });
                 if cards {
                     // the card's other lines stay: without them the name jumped to the middle of the card (issue 4760)
                     v_flex().flex_1().min_w_0().gap(px(CARD_LINE_GAP)).child(name_box).children(facts.unwrap_or_default().into_iter().map(fact_line))
@@ -8513,7 +8535,7 @@ impl FolderView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         // a press anywhere else applies the new name, as in Explorer (issue 180)
                         .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                        .child(inp.render_single(RenameSize::caption(), px(0.))),
+                        .child(inp.render_single(RenameSize::caption())),
                 )
             });
         // (a picture reads as any other item: its name, then what it is, its size and date)
@@ -9954,7 +9976,7 @@ impl FolderView {
         if self.sort.key != SortKey::Size || !(self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything) {
             return;
         }
-        if self.location().path().is_some_and(crate::archive_view::is_browsable_path) {
+        if !self.location().path().is_none_or(crate::archive_view::folder_has_size) {
             return;
         }
         let dirs: Vec<PathBuf> = (0..self.entries.len()).filter(|&i| self.entries[i].is_dir()).filter_map(|i| self.path_of(i as u32)).collect();
@@ -9971,6 +9993,9 @@ impl FolderView {
 
     /// The network half of `folder_sizes_here`: false on a network drive with "folder sizes on network" off.
     fn sizes_allowed_on_this_place(&self, cx: &App) -> bool {
+        if self.location().path().is_some_and(rf_win::ftp::is_remote) {
+            return false;
+        }
         let s = cx.global::<crate::settings::Settings>();
         if s.folder_sizes_on_network {
             return true;
@@ -10024,6 +10049,9 @@ impl FolderView {
     /// The command bar's button: every folder listed is measured, as its own "Calculate size" link would (again, when it had
     /// been).
     pub(crate) fn measure_all_folders(&mut self, cx: &mut Context<Self>) {
+        if self.location().path().is_some_and(rf_win::ftp::is_remote) {
+            return;
+        }
         let dirs: Vec<PathBuf> = (0..self.entries.len()).filter(|&i| self.entries[i].is_dir()).filter_map(|i| self.path_of(i as u32)).collect();
         for dir in dirs {
             self.measure_by_hand(dir, cx);
@@ -10657,6 +10685,26 @@ impl FolderView {
         self.ring.show(cr::Ring::new(center, targets, self.ring.serial, cr::Mode::Click));
         cx.notify();
         true
+    }
+
+    /// Where files let go on this folder go. `None` where there is no folder to take them (Home, a tag).
+    pub(crate) fn drop_dest(&self) -> Option<PathBuf> {
+        self.current_dir().or_else(|| self.shell_dest())
+    }
+
+    /// Files let go on the folder itself: its list, or the status bar under it.
+    pub(crate) fn drop_here(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.drag_edge = None;
+        self.ring.end();
+        if let Some(dir) = self.current_dir() {
+            drop_and_select(cx.entity().downgrade(), paths, dir, cx);
+        } else if let Some(dest) = self.shell_dest() {
+            // a phone's folder: Windows' engine copies onto the device, then the folder is read again (issue 221)
+            let view = cx.entity().downgrade();
+            crate::workspace::drop_files_then(paths, dest, cx, move |_, cx| {
+                let _ = view.update(cx, |v, cx| v.refresh(cx));
+            });
+        }
     }
 
     fn drag_near_edge(&mut self, speed: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -12028,8 +12076,7 @@ impl FolderView {
         let a11y = window.is_a11y_active();
         // (with the style "column" the age has a column of its own and the rows stay plain)
         let heat_now = (prefs.heatmap && !heat_column(prefs)).then(now_ms);
-        // folders inside an archive have no size of their own to measure
-        let measurable = !self.location().path().is_some_and(crate::archive_view::is_browsable_path);
+        let measurable = self.location().path().is_none_or(crate::archive_view::folder_has_size);
         let folder_sizes = self.folder_sizes_here(cx) || prefs.folder_sizes_everything;
         let on_disk = prefs.folder_size_on_disk;
         let vis = self.visible_cols(cx);
@@ -12243,7 +12290,7 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(inp.render_single(RenameSize::label(list_text), px(RENAME_TEXT_LIFT)))
+                    .child(inp.render_in_row(RenameSize::label(list_text), phi(), px(TILE_RENAME_LIFT)))
                     .into_any_element(),
                 None => {
                     let plain = div()
@@ -12423,9 +12470,8 @@ impl FolderView {
                     cells.extend(sync_cell.map(|c| (ColKey::Sync, c.into_any_element())));
                     cells.extend(commit_cells);
                     cells.extend(age_now.map(|now| {
-                        // the later of modified and created, as the tint of the other views (a copied file keeps its source's date);
                         // minutes rounded as Date modified's "22 min ago" is, so that the two agree
-                        let changed = e.modified_ms.max(e.created_ms);
+                        let changed = heat_time(e, crate::settings::heatmap_date());
                         let badge = heat_minutes(changed, now).zip(heat_badge(changed, now, p.dark, p.liquid)).map(|(m, badge)| {
                             h_flex()
                                 .w(age_badge_w)
@@ -12616,7 +12662,7 @@ impl FolderView {
             } else {
                 empty_state(p, L::TriangleAlert, crate::i18n::td(err), t!("Klasör açılamadı")).into_any_element()
             }
-        } else if shown == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD {
+        } else if shown == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD && self.rows_until_read().is_none() {
             let text = self.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
         } else if shown == 0 && !self.loading {
@@ -13066,17 +13112,7 @@ impl FolderView {
                         this.drag_near_edge(speed, window, cx);
                     }))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.drag_edge = None;
-                        this.ring.end();
-                        if let Some(dir) = this.current_dir() {
-                            drop_and_select(cx.entity().downgrade(), paths, dir, cx);
-                        } else if let Some(dest) = this.shell_dest() {
-                            // a phone's folder: Windows' engine copies onto the device, then the folder is read again (issue 221)
-                            let view = cx.entity().downgrade();
-                            crate::workspace::drop_files_then(paths, dest, cx, move |_, cx| {
-                                let _ = view.update(cx, |v, cx| v.refresh(cx));
-                            });
-                        }
+                        this.drop_here(paths, cx);
                     }))
                     .children(parent_row)
                     .child(body)
@@ -13556,14 +13592,16 @@ impl FolderView {
                                 .w(px(DL_BAR))
                                 .flex_shrink_0()
                                 .h(px(if cloud_mount { 24. } else { 14. }))
-                                .when(!cloud_mount, |bar| bar.bg(p.pressed).child(div().h_full().bg(bar_color).w(relative(frac))))
+                                .when(!cloud_mount && !d.no_media, |bar| bar.bg(p.pressed).child(div().h_full().bg(bar_color).w(relative(frac))))
                                 .when(cloud_mount, |bar| bar.text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın"))),
                         )
                         .child(sized(if !cloud_mount && d.total > 0 { format::size(d.total) } else { String::new() }))
-                        .child(sized(if !cloud_mount && d.total > 0 { format::size(d.free) } else { String::new() }).text_color(p.text_secondary))
+                        .child(sized(if d.no_media { if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") }.to_string() } else if !cloud_mount && d.total > 0 { format::size(d.free) } else { String::new() }).text_color(p.text_secondary))
                         .child(div().w(px(DL_FS)).flex_shrink_0().pl_2().whitespace_nowrap().text_color(p.text_secondary).child(d.fs.clone()))
                         // where the space goes, as its own tab, as on the card
-                        .child(
+                        .child(if d.no_media {
+                            div().size(px(24.)).flex_shrink_0().into_any_element()
+                        } else {
                             div()
                                 .id(("drive-usage", i))
                                 .size(px(24.))
@@ -13578,8 +13616,9 @@ impl FolderView {
                                     cx.stop_propagation();
                                     cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(usage_root.clone())))
                                 }))
-                                .child(Icon::new(L::ChartPie).size(icon::SM).text_color(p.text_secondary)),
-                        )
+                                .child(Icon::new(L::ChartPie).size(icon::SM).text_color(p.text_secondary))
+                                .into_any_element()
+                        })
                         .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
                         .on_mouse_down(
@@ -13622,7 +13661,7 @@ impl FolderView {
                                             .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
                                             .when(crate::i18n::active().is_rtl(), |d| d.flex()).child(full)
                                     })
-                                    .when(!cloud_mount, |tile| tile.child(
+                                    .when(!cloud_mount && !d.no_media, |tile| tile.child(
                                         div()
                                             .h(px(6.))
                                             .w_full()
@@ -13640,28 +13679,39 @@ impl FolderView {
                                             .whitespace_nowrap()
                                             .text_xs()
                                             .text_color(p.text_secondary)
-                                            .child(div().min_w_0().overflow_hidden().text_ellipsis().child(if cloud_mount { t!("Bulut kotası için Google One’a bakın").to_string() } else if d.total > 0 { crate::rtl::capacity_line(&format::size(d.free), t!("boş"), &format::size(d.total)) } else { String::new() }))
-                                            .when(!cloud_mount && d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
+                                            .child(div().min_w_0().overflow_hidden().text_ellipsis().child(if d.no_media {
+                                                let status = if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") };
+                                                if d.total > 0 { format!("{} · {}", format::size(d.total), status) } else { status.to_string() }
+                                            } else if cloud_mount {
+                                                t!("Bulut kotası için Google One’a bakın").to_string()
+                                            } else if d.total > 0 {
+                                                crate::rtl::capacity_line(&format::size(d.free), t!("boş"), &format::size(d.total))
+                                            } else {
+                                                String::new()
+                                            }))
+                                            .when(!cloud_mount && !d.no_media && d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
                                     ),
                             )
                             // where the space goes, as its own tab (the card itself opens the drive)
-                            .child(
-                                div()
-                                    .id(("drive-usage", i))
-                                    .size(px(28.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(theme::RADIUS_SM)
-                                    .hover(|s| s.bg(p.hover))
-                                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Disk kullanımını göster"), cx))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(usage_root.clone())))
-                                    }))
-                                    .child(Icon::new(L::ChartPie).size(icon::MD).text_color(p.text_secondary)),
-                            ),
+                            .when(!d.no_media, |c| {
+                                c.child(
+                                    div()
+                                        .id(("drive-usage", i))
+                                        .size(px(28.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(theme::RADIUS_SM)
+                                        .hover(|s| s.bg(p.hover))
+                                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Disk kullanımını göster"), cx))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(usage_root.clone())))
+                                        }))
+                                        .child(Icon::new(L::ChartPie).size(icon::MD).text_color(p.text_secondary)),
+                                )
+                            }),
                     )
                     .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
@@ -15411,7 +15461,7 @@ fn marquee_scroll_speed(over: f32) -> f32 {
 
 #[derive(Default)]
 struct ColumnReads {
-    pending: std::collections::HashMap<PathBuf, u64>,
+    pending: std::collections::HashMap<PathBuf, (u64, Instant)>,
     generation: u64,
 }
 
@@ -15421,8 +15471,13 @@ impl ColumnReads {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
-        self.pending.insert(dir.to_path_buf(), self.generation);
+        self.pending.insert(dir.to_path_buf(), (self.generation, Instant::now()));
         Some(self.generation)
+    }
+
+    /// Whether this folder's read has lasted long enough to say so. Said at once, the word flashed at each click (issue 6507).
+    fn is_slow(&self, dir: &Path) -> bool {
+        self.pending.get(dir).is_some_and(|(_, since)| since.elapsed() >= SLOW_LOAD)
     }
 
     fn invalidate(&mut self) {
@@ -15435,7 +15490,7 @@ impl ColumnReads {
 
     fn finish(&mut self, dir: &Path, generation: u64) -> bool {
         // A read started before F5 or a folder update must neither fill the cache nor remove a newer read of the same folder.
-        if self.pending.get(dir) == Some(&generation) {
+        if self.pending.get(dir).is_some_and(|(g, _)| *g == generation) {
             self.pending.remove(dir);
             true
         } else {
@@ -15443,6 +15498,12 @@ impl ColumnReads {
         }
     }
 }
+
+/// How many items one read of a side column's folder hands over at a time.
+const SIDE_COLUMN_BATCH: usize = 4096;
+
+/// The largest folder whose rows are kept for a side column as it is left: they are copied and sorted on the interface thread.
+const KEPT_COLUMN_MOST: usize = 2000;
 
 const COL_W: Pixels = px(250.);
 
@@ -15579,6 +15640,7 @@ fn static_column(
     id: ElementId,
     dir: PathBuf,
     list: Option<Arc<Vec<Entry>>>,
+    slow: bool,
     width: Pixels,
     highlight: Option<String>,
     scroll: Option<UniformListScrollHandle>,
@@ -15602,7 +15664,7 @@ fn static_column(
         h.finish() as usize
     };
     let body: AnyElement = match list {
-        None => div().p_3().text_xs().text_color(p.text_tertiary).child(t!("Yükleniyor…")).into_any_element(),
+        None => div().p_3().text_xs().text_color(p.text_tertiary).when(slow, |d| d.child(t!("Yükleniyor…"))).into_any_element(),
         Some(list) if list.is_empty() => div().p_3().text_xs().text_color(p.text_tertiary).child(t!("Boş")).into_any_element(),
         Some(list) => {
             let n = list.len();
@@ -15972,10 +16034,9 @@ fn focus_walk_fill(p: &Palette) -> Hsla {
     theme::wash(p.selection, p.accent, if p.dark { 0.16 } else { 0.12 })
 }
 
-/// How far the rename field is lifted: the field's line sat 2 px lower than the row drew the same name, so the
-/// name jumped down when F2 opened the box (issue 1146). Measured in Details (rows of 22 to 52 px), List and Columns.
-const RENAME_TEXT_LIFT: f32 = 2.;
-/// The same for the Grid's name box (smaller text, centred): measured 1 px (issue 1146, 1.1.4 still moved it down there).
+/// How far a tile's rename field is lifted when it stands in a row: its first line sat 2 px lower than the name (issue 1146).
+const TILE_RENAME_LIFT: f32 = 2.;
+/// How far the Grid's one-line name box is lifted (smaller text, centred): measured 1 px (issue 1146, 1.1.4 still moved it down there).
 const GRID_RENAME_LIFT: f32 = 1.;
 
 /// The empty strip between the rows of the details list and the list's right edge (the preview pane, the other pane, the window).
@@ -16025,11 +16086,6 @@ mod gutter_tests {
 /// Whether `path` names a `.lnk` shortcut (by its name only).
 fn is_lnk(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-}
-
-/// Whether `path` names a Windows library (`.library-ms`), by its name only.
-fn is_library_file(path: &std::path::Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("library-ms"))
 }
 
 /// The folder a `.lnk` file points at, if it points at one (reads the link and asks the disk: call it off the UI thread).
@@ -17417,6 +17473,13 @@ fn space_target(cursor: Option<usize>, len: usize) -> Option<usize> {
     Some(cursor.map_or(0, |c| c.min(last)))
 }
 
+/// The item the keyboard is on when Tab brings it to the list, and whether that item is selected: the one it was on (`at`) as it is,
+/// else the first one, selected. With Total Commander's keys (`tc_keys`) the selection is the marks, which F5, F6 and F8 act on, and
+/// only Insert, Space and the like set them: the cursor comes to the first item and marks nothing. Pure.
+fn entered_at(at: Option<usize>, tc_keys: bool) -> (usize, bool) {
+    at.map_or((0, !tc_keys), |vi| (vi, false))
+}
+
 /// Marks `ei`, or takes its mark off; the other marks stay. Pure.
 fn toggle_mark(selected: &mut HashSet<u32>, ei: u32) {
     if !selected.remove(&ei) {
@@ -17442,8 +17505,16 @@ fn cursor_outline(is_cursor: bool, marked: bool, marks: usize, walking: bool, tc
 
 #[cfg(test)]
 mod tc_marks_tests {
-    use super::{cursor_outline, space_target, toggle_all, toggle_mark};
+    use super::{cursor_outline, entered_at, space_target, toggle_all, toggle_mark};
     use std::collections::HashSet;
+
+    #[test]
+    fn tab_into_the_list_marks_nothing() {
+        assert_eq!(entered_at(None, true), (0, false), "the cursor alone comes to the first item");
+        assert_eq!(entered_at(Some(4), true), (4, false));
+        assert_eq!(entered_at(None, false), (0, true), "without these keys the first item is selected, as before");
+        assert_eq!(entered_at(Some(4), false), (4, false));
+    }
 
     #[test]
     fn star_marks_all_then_all_off() {
@@ -18559,6 +18630,153 @@ const PHOTO_ROW_STEP: isize = 1 << 20;
 /// waited for to its end.
 const WSEARCH_SILENCE: Duration = Duration::from_secs(8);
 
+/// The folders of a library to search, without those that lie inside another of them: their files would be found twice.
+fn separate_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for f in folders {
+        if out.iter().any(|o| f.starts_with(o)) {
+            continue;
+        }
+        out.retain(|o| !o.starts_with(&f));
+        out.push(f);
+    }
+    out
+}
+
+/// One folder of a search, on the search's own thread: the hits go to `tx`, the answer is how many there were. `None`: cancelled.
+fn search_under(
+    root: &std::path::Path,
+    query: &str,
+    include_hidden: bool,
+    use_index: bool,
+    max_results: usize,
+    tx: &mpsc::UnboundedSender<Msg>,
+    cancel: &Arc<AtomicBool>,
+) -> Option<Result<usize, String>> {
+    // 1. our name index (milliseconds) when it covers this folder
+    let glob = query.contains(['*', '?']);
+    // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
+    // works in every folder. Windows' search (step 2) gets the text as typed: it has its own "kind:".
+    let own = crate::search_kinds::expand(query);
+    let mut seen: Option<std::collections::HashSet<String>> = None;
+    let mut found = 0usize;
+    let t_index = std::time::Instant::now();
+    let _ = tx.unbounded_send(Msg::Stage(SearchStage::Index));
+    // No folder (a search started on Home, issue 377): every drive our name index covers, and only that (there is no
+    // folder to ask Windows' search about or to walk).
+    if root.as_os_str().is_empty() {
+        let mut paths = Vec::new();
+        for (drive, state, _, _) in rf_win::indexer::status() {
+            if state == rf_win::indexer::State::Ready
+                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, max_results.saturating_sub(paths.len()))
+            {
+                paths.extend(found);
+            }
+        }
+        let n = send_index_hits(&paths, tx, cancel);
+        log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
+        return Some(Ok(n));
+    }
+    // (Windows Search gave up on: the walk keeps saying so)
+    let mut windows_silent = false;
+    if let Some(paths) = rf_win::indexer::search(&own, root, include_hidden, max_results) {
+        let looked_up = t_index.elapsed();
+        found = send_index_hits(&paths, tx, cancel);
+        log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
+        seen = Some(paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
+    }
+    // 2. Windows Search (names + contents + AQS) where the folder is indexed: with
+    //    our index, only what it adds (matches inside files)
+    // (both asked of Windows' search service, which can hang where it is broken or switched off: issue 67, "it just
+    // says loading": each answer is waited for only so long, then the disk is walked as where nothing is indexed)
+    let indexed = use_index && !glob && {
+        let r = root.to_path_buf();
+        within(Duration::from_secs(3), move || rf_win::wsearch::is_indexed(&r)).unwrap_or_else(|| {
+            log::warn!("search: Windows Search did not say in 3 s whether {} is indexed; walking instead", root.display());
+            false
+        })
+    };
+    if indexed {
+        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Windows));
+        let tx2 = tx.clone();
+        let seen2 = seen.clone();
+        let (root2, query2, cancel2) = (root.to_path_buf(), query.to_string(), cancel.clone());
+        // its own stop, so that a search that gives nothing for long can be left
+        let given_up = Arc::new(AtomicBool::new(false));
+        let given_up2 = given_up.clone();
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delivered2 = delivered.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().name("rf-wsearch".into()).spawn(move || {
+            let stop = || cancel2.load(Ordering::Relaxed) || given_up2.load(Ordering::Relaxed);
+            let r = rf_win::wsearch::search(&root2, &query2, max_results, &stop, &mut |hits| {
+                delivered2.fetch_add(hits.len().max(1), Ordering::Relaxed);
+                let mut es = Vec::with_capacity(hits.len());
+                let mut ps = Vec::with_capacity(hits.len());
+                for h in hits {
+                    if !include_hidden && h.entry.is_hidden() {
+                        continue;
+                    }
+                    if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
+                        continue;
+                    }
+                    let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
+                    ps.push(parent);
+                    es.push(h.entry);
+                }
+                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+            });
+            let _ = done_tx.send(r.map(|n| n as usize).map_err(|e| format!("{e:#}")));
+        });
+        let started = std::time::Instant::now();
+        let r = loop {
+            match done_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(r) => break Some(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Some(Err("the Windows Search thread ended".into())),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if delivered.load(Ordering::Relaxed) == 0 && started.elapsed() >= WSEARCH_SILENCE {
+                given_up.store(true, Ordering::Relaxed);
+                let _ = tx.unbounded_send(Msg::Stage(SearchStage::WindowsSilent));
+                windows_silent = true;
+                log::warn!("search: Windows Search gave nothing for \"{query}\" in {} s; walking instead", WSEARCH_SILENCE.as_secs());
+                break None;
+            }
+        };
+        match r {
+            Some(Ok(n)) => {
+                return Some(Ok(n + found));
+            }
+            Some(Err(e)) if seen.is_none() => log::warn!("index search failed, walking instead: {e}"),
+            Some(Err(e)) => log::warn!("Windows Search failed: {e}"),
+            None => {}
+        }
+    }
+    if seen.is_some() {
+        return Some(Ok(found));
+    }
+    // 3. walking the disk
+    if !windows_silent {
+        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
+    }
+    let q = rf_win::search::SearchQuery { root: root.to_path_buf(), pattern: own, include_hidden, max_results };
+    let tx2 = tx.clone();
+    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
+        let mut es = Vec::with_capacity(hits.len());
+        let mut ps = Vec::with_capacity(hits.len());
+        for h in hits {
+            let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
+            ps.push(parent);
+            es.push(h.entry);
+        }
+        let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+    });
+    Some(r.map(|s| s.hits as usize).map_err(|e| e.to_string()))
+}
+
 /// Runs `f` on a thread of its own and waits for its answer at most `limit`; `None` when it did not come in time (the thread is
 /// left to end by itself).
 fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -18957,6 +19175,13 @@ mod heatmap_tests {
         // a date in the future (a clock that was ahead) counts as just now
         assert_eq!(heat_fill(now + 3_600_000, now, true).map(|c| c.h), heat_fill(now, now, true).map(|c| c.h));
     }
+
+    #[test]
+    fn heat_time_respects_modified_only_setting() {
+        let e = super::Entry::new("restored.txt", rf_core::EntryKind::File, 10, 1_000, 5_000, 0);
+        assert_eq!(super::heat_time(&e, crate::settings::HeatDate::Latest), 5_000);
+        assert_eq!(super::heat_time(&e, crate::settings::HeatDate::Modified), 1_000);
+    }
 }
 
 #[cfg(test)]
@@ -19332,6 +19557,9 @@ mod library_file_tests {
     #[test]
     fn a_library_file_is_known_by_its_extension() {
         assert!(is_library_file(Path::new(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Libraries\Documents.library-ms")));
+        // (its folders are searched one by one; one inside another is searched with it, not twice)
+        let folders = |l: &[&str]| l.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(super::separate_folders(folders(&["/m/films/new", "/d", "/m/films", "/d", "/m/films-2"])), folders(&["/d", "/m/films", "/m/films-2"]));
         assert!(is_library_file(Path::new("Pictures.LIBRARY-MS")));
         assert!(!is_library_file(Path::new("Documents.library-ms.txt")));
         assert!(!is_library_file(Path::new("library-ms")));
