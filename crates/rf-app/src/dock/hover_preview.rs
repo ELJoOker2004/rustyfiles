@@ -700,9 +700,26 @@ fn bar_height(picture: f32, populated: bool) -> f32 {
     if populated { (picture - 12.).clamp(0., 32.) } else { 0. }
 }
 
+struct ButtonImage {
+    image: Arc<RenderImage>,
+    background: Hsla,
+}
+
+// Apps choose their own icon colors. The glass behind a preview can be just as bright
+// as the icon, even in dark mode. Ignore transparent padding when choosing a backing.
+fn button_background(bgra: &[u8]) -> Hsla {
+    let mut weight = 0u64;
+    let mut brightness = 0u64;
+    for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+        weight += u64::from(a);
+        brightness += u64::from(a) * (21 * u64::from(r) + 72 * u64::from(g) + 7 * u64::from(b));
+    }
+    rgb(if brightness >= 12800 * weight { 0x202124 } else { 0xf6f7f8 }).into()
+}
+
 pub struct PreviewView {
     actions: Vec<Vec<Action>>,
-    images: Vec<Vec<Option<Arc<RenderImage>>>>,
+    images: Vec<Vec<Option<ButtonImage>>>,
     island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
@@ -775,7 +792,7 @@ impl PreviewView {
 
     /// The buttons' pictures leave the GPU's atlas too, once the frame that still draws them is over: a preview is shown many times a day.
     fn let_go_images(&mut self, cx: &mut Context<Self>) {
-        let old: Vec<_> = self.images.drain(..).flatten().flatten().collect();
+        let old: Vec<_> = self.images.drain(..).flatten().flatten().map(|b| b.image).collect();
         if !old.is_empty() {
             cx.defer(move |cx| old.into_iter().for_each(|img| cx.drop_image(img, None)));
         }
@@ -789,7 +806,8 @@ impl PreviewView {
             let Action::Native(b) = a else { return None };
             let icon = b.icon.as_ref()?;
             let buf = image::RgbaImage::from_raw(icon.width, icon.height, icon.bgra.clone())?;
-            Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+            let image = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+            Some(ButtonImage { image, background: button_background(&icon.bgra) })
         }).collect()).collect();
         self.actions = next;
         if resize { self.refresh_pictures(cx); } else { cx.notify(); }
@@ -979,8 +997,10 @@ impl Render for PreviewView {
             for (j, action) in actions.iter().cloned().enumerate() {
                 let (tip, enabled, content) = match &action {
                     Action::Native(btn) => {
-                        let content = match self.images[i][j].clone() {
-                            Some(img) => gpui::img(img).size(px(16.)).into_any_element(),
+                        let content = match &self.images[i][j] {
+                            Some(img) => div().size(px(26.)).rounded(px(6.)).bg(img.background)
+                                .flex().items_center().justify_center()
+                                .child(gpui::img(img.image.clone()).size(px(16.))).into_any_element(),
                             None => div().truncate().text_size(px(11.)).child(btn.tip.clone()).into_any_element(),
                         };
                         (btn.tip.clone(), btn.enabled(), content)
@@ -1037,6 +1057,17 @@ impl Render for PreviewView {
 #[cfg(test)]
 mod tests {
     use super::with_alpha;
+
+    #[test]
+    fn preview_buttons_contrast_with_the_visible_parts_of_app_icons() {
+        use super::button_background;
+        let dark: gpui::Hsla = gpui::rgb(0x202124).into();
+        let light: gpui::Hsla = gpui::rgb(0xf6f7f8).into();
+        assert_eq!(button_background(&[190, 187, 185, 255, 0, 0, 0, 0, 0, 0, 0, 32]), dark);
+        assert_eq!(button_background(&[32, 32, 32, 255, 255, 255, 255, 0, 255, 255, 255, 16]), light);
+        assert_eq!(button_background(&[0, 255, 0, 255]), dark);
+        assert_eq!(button_background(&[255, 0, 0, 255]), light);
+    }
 
     #[test]
     fn an_open_preview_tracks_taskbar_changes_without_reopening_a_closed_card() {
