@@ -307,6 +307,7 @@ pub struct Keys {
     /// The Start panel's "Önerilenler" section: read from the settings when the panel opens.
     pub start_recommended: bool,
     pub search_history: bool,
+    pub search_home: bool,
     /// Restart and Shut down skip the confirmation question in the Start panel and Dock menu (issue 3196): read when an item is chosen.
     pub power_skip_confirmation: bool,
     pub start_app_overview: bool,
@@ -498,6 +499,7 @@ impl Keys {
             app_theme: (s.emoji_panel || s.shell_clip_panel || crate::dock::host::follows_app_theme(s)).then(|| (s.theme, s.theme_folder.clone(), s.accent_color.clone(), s.backdrop)),
             start_recommended: s.dock_start_recommended,
             search_history: s.dock_search_history,
+            search_home: s.dock_search_home,
             power_skip_confirmation: s.dock_power_skip_confirmation,
             start_app_overview: s.dock_start_app_overview,
             start_grow: s.dock_start_grow,
@@ -973,6 +975,7 @@ mod tests {
             |s| s.dock_unified = true,
             |s| s.dock_start_recommended = false,
             |s| s.dock_search_history = true,
+            |s| s.dock_search_home = true,
             |s| s.dock_power_skip_confirmation = true,
             |s| s.dock_start_app_overview = true,
             |s| s.dock_start_grow = false,

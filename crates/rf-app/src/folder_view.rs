@@ -1548,6 +1548,24 @@ fn is_previews_key(key: &str, keys: &[String], typing: bool) -> bool {
     !typing && keys.iter().any(|k| k == key)
 }
 
+/// A pane's own filter strip is there when it was opened, and as long as something of it still filters the pane: files would be missing
+/// with nothing to say why (a pane that was filtered before it had a strip of its own).
+fn filter_row_shown(opened: bool, has_text: bool, has_choices: bool) -> bool {
+    opened || has_text || has_choices
+}
+
+#[cfg(test)]
+mod filter_row_tests {
+    use super::filter_row_shown;
+
+    #[test]
+    fn a_filtered_pane_always_shows_its_strip() {
+        assert!(!filter_row_shown(false, false, false));
+        assert!(filter_row_shown(true, false, false), "opened, with nothing typed yet");
+        assert!(filter_row_shown(false, true, false) && filter_row_shown(false, false, true));
+    }
+}
+
 #[cfg(test)]
 mod preview_key_tests {
     #[test]
@@ -2018,6 +2036,41 @@ fn selected_picture_row(visible: &[u32], selected: &HashSet<u32>, entries: &[Ent
     })
 }
 
+fn cursor_entry_in(visible: &[u32], selected: &HashSet<u32>, cursor: Option<usize>, focus_walk: bool) -> Option<u32> {
+    // the cursor rests on an unselected item only after a Ctrl+arrow walk (`focus_walk`): keyboard commands (Quick Look
+    // on Space, for one) then act on it; after any other change the cursor only answers when that item is selected
+    cursor
+        .and_then(|c| visible.get(c).copied())
+        .filter(|ei| focus_walk || selected.contains(ei))
+        .or_else(|| (selected.len() == 1).then(|| *selected.iter().next().unwrap()))
+}
+
+fn preview_entry_in(visible: &[u32], selected: &HashSet<u32>, cursor: Option<usize>, focus_walk: bool, entries: &[Entry]) -> Option<u32> {
+    cursor_entry_in(visible, selected, cursor, focus_walk).or_else(|| {
+        let row = selected_picture_row(visible, selected, entries)?;
+        visible.get(row).copied()
+    })
+}
+
+/// Whether Space can open a single-file preview or a two-file comparison in DirectLook.
+/// Deselecting a third item (or a marquee over two files) leaves the cursor outside the selection,
+/// so `preview_entry_in` can be `None` for non-image files even though two files are selected to compare.
+fn can_preview_entries(
+    visible: &[u32],
+    selected: &HashSet<u32>,
+    cursor: Option<usize>,
+    focus_walk: bool,
+    entries: &[Entry],
+    path_of: impl Fn(u32) -> Option<PathBuf>,
+    inside_archive: impl Fn(&Path) -> bool,
+) -> bool {
+    preview_entry_in(visible, selected, cursor, focus_walk, entries)
+        .filter(|&ei| entries.get(ei as usize).is_some())
+        .and_then(&path_of)
+        .is_some()
+        || crate::workspace::two_selected_files_in(visible, selected, entries, path_of, inside_archive).is_some()
+}
+
 /// Selects `visible[from..=to]` (either way round) in place of everything else, and gives back the index the keyboard is left on.
 fn select_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to: usize) -> usize {
     selected.clear();
@@ -2458,6 +2511,9 @@ pub struct FolderView {
     /// `filter.query` was typed into the filter strip, not the search box: the two share it, and a tab brought back to the front
     /// gives it back to the one that wrote it (it went to the search box, whose closing then emptied the filter).
     pub(crate) query_by_filter: bool,
+    /// The filter strip over this pane was opened (Settings → `dual_pane_own_toolbar`: each pane of a split tab has its own; the one
+    /// shared strip is the window's). See [`Self::filter_row_shown`].
+    pub(crate) filter_row: bool,
     /// The search box's text as it was typed (`filter.query` has "kind:video" as the list of that kind's extensions).
     typed_query: String,
     /// What the filter strip is set to for this tab (`filter.picks` is what the list makes of it).
@@ -3078,6 +3134,7 @@ impl FolderView {
             picking: false,
             picker_links: Default::default(),
             query_by_filter: false,
+            filter_row: false,
             typed_query: String::new(),
             choices: Default::default(),
             picks_made_for: None,
@@ -7121,6 +7178,33 @@ impl FolderView {
         self.query_by_filter = true;
     }
 
+    /// Whether something is chosen in the filter strip beside its name box.
+    pub(crate) fn has_choices(&self) -> bool {
+        self.choices != Default::default()
+    }
+
+    /// Takes back what was chosen in the filter strip.
+    pub(crate) fn clear_choices(&mut self, cx: &mut Context<Self>) {
+        self.choices = Default::default();
+        self.picks_made_for = None;
+        self.set_picks(Default::default(), cx);
+    }
+
+    /// Whether this pane's own filter strip is there: opened, or the pane is still filtered by it.
+    pub(crate) fn filter_row_shown(&self) -> bool {
+        filter_row_shown(self.filter_row, self.query_by_filter && !self.filter.query.is_empty(), self.has_choices())
+    }
+
+    /// Closes this pane's own filter strip: the pane shows all its files again (the search box's text is not the strip's to clear).
+    pub(crate) fn close_filter_row(&mut self, cx: &mut Context<Self>) {
+        self.filter_row = false;
+        if self.query_by_filter {
+            self.set_query(String::new(), cx);
+        }
+        self.clear_choices(cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_picks(&mut self, picks: rf_core::entry::Picks, cx: &mut Context<Self>) {
         if self.filter.picks != picks {
             self.filter.picks = picks;
@@ -10714,7 +10798,16 @@ impl FolderView {
     pub(crate) fn can_preview(&self) -> bool {
         #[cfg(windows)]
         if self.location().cloud_address().is_some() { return self.cloud_file().is_some(); }
-        self.preview_target().is_some()
+        if matches!(self.location(), Location::Home) { return self.preview_target().is_some(); }
+        can_preview_entries(
+            &self.visible,
+            &self.selected,
+            self.cursor,
+            self.focus_walk,
+            &self.entries,
+            |ei| self.path_of(ei),
+            |p| crate::archive_view::split_inside(p).is_some(),
+        )
     }
 
     #[cfg(windows)]
@@ -10739,10 +10832,7 @@ impl FolderView {
             let name = path.file_name()?.to_string_lossy().into_owned();
             return Some((path, Entry::new(&name, rf_core::EntryKind::File, 0, 0, 0, 0)));
         }
-        let ei = self.cursor_entry().or_else(|| {
-            let row = selected_picture_row(&self.visible, &self.selected, &self.entries)?;
-            self.visible.get(row).copied()
-        })?;
+        let ei = preview_entry_in(&self.visible, &self.selected, self.cursor, self.focus_walk, &self.entries)?;
         let e = self.entries.get(ei as usize)?;
         // (a rename that has landed on the disk but not yet in the listing: the row already shows
         // the new name, so the pane carries it too instead of Entry.name's old one — issue 3526)
@@ -10761,12 +10851,7 @@ impl FolderView {
 
     /// Entry under the keyboard cursor, else the single selected entry.
     pub(crate) fn cursor_entry(&self) -> Option<u32> {
-        // the cursor rests on an unselected item only after a Ctrl+arrow walk (`focus_walk`): keyboard commands (Quick Look
-        // on Space, for one) then act on it; after any other change the cursor only answers when that item is selected
-        self.cursor
-            .and_then(|c| self.visible.get(c).copied())
-            .filter(|ei| self.focus_walk || self.selected.contains(ei))
-            .or_else(|| (self.selected.len() == 1).then(|| *self.selected.iter().next().unwrap()))
+        cursor_entry_in(&self.visible, &self.selected, self.cursor, self.focus_walk)
     }
 
     pub(crate) fn uses_multiline_rename(&self) -> bool {
@@ -19692,6 +19777,37 @@ mod selected_picture_tests {
         assert_eq!(selected_picture_row(&[1], &selected, &entries), None);
         assert_eq!(selected_picture_row(&[0, 2], &[0, 3].into_iter().collect(), &entries), Some(0));
         assert_eq!(selected_picture_row(&[0, 2], &Default::default(), &entries), None);
+    }
+
+    #[test]
+    fn space_can_compare_two_selected_files_after_deselecting_a_third() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+
+        let entries = [
+            Entry::new("a.txt", EntryKind::File, 1, 1, 1, 0),
+            Entry::new("b.txt", EntryKind::File, 1, 1, 1, 0),
+            Entry::new("c.txt", EntryKind::File, 1, 1, 1, 0),
+            Entry::new("dir", EntryKind::Dir, 0, 1, 1, 0),
+        ];
+        let visible = [0, 1, 2, 3];
+        let path_of = |ei: u32| entries.get(ei as usize).map(|e| PathBuf::from(format!(r"C:\x\{}", e.name)));
+        let no_archive = |_: &Path| false;
+
+        // Three files selected, then the third is Ctrl-clicked off: two files stay selected while the cursor stays on the deselected row.
+        let two_files: HashSet<u32> = [0, 1].into_iter().collect();
+        assert!(super::can_preview_entries(&visible, &two_files, Some(2), false, &entries, path_of, no_archive));
+        // A marquee over two non-image files leaves no cursor at all.
+        assert!(super::can_preview_entries(&visible, &two_files, None, false, &entries, path_of, no_archive));
+        // A folder among the two cannot be compared, and an archive member has no path of its own to compare.
+        let file_and_dir: HashSet<u32> = [0, 3].into_iter().collect();
+        assert!(!super::can_preview_entries(&visible, &file_and_dir, Some(2), false, &entries, path_of, no_archive));
+        assert!(!super::can_preview_entries(&visible, &two_files, Some(2), false, &entries, path_of, |p| p.ends_with("b.txt")));
+        // When a filter hides one of the two selected files, only one is shown so there is no pair to compare.
+        assert!(!super::can_preview_entries(&[0, 2], &two_files, Some(1), false, &entries, path_of, no_archive));
+        // Three non-image files with the cursor outside the selection are neither a compare pair nor a single preview target.
+        let three_files: HashSet<u32> = [0, 1, 2].into_iter().collect();
+        assert!(!super::can_preview_entries(&visible, &three_files, Some(3), false, &entries, path_of, no_archive));
     }
 }
 

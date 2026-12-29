@@ -869,6 +869,16 @@ pub enum ExtractTaken {
     KeepBoth,
 }
 
+/// Whose drawings the icons of the interface are (not those of files and folders, which are [`IconThemePref`]'s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceIcons {
+    /// As it always was.
+    #[default]
+    Lucide,
+    Hugeicons,
+}
+
 /// Which answer of a copy's "already exists" question is the highlighted one in the operation's card (issue 4492: Keep both was the
 /// only one, and a click on it out of habit left an update that was meant to replace the old files undone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1020,6 +1030,8 @@ pub struct MenuPrefs {
     pub group_by: bool,
     /// Show "Show disk usage", there and in a folder's own menu.
     pub disk_usage: bool,
+    /// Show "Scan with RustyTree" under it, while that add-on is installed.
+    pub rustytree: bool,
     /// Offer Adobe Bridge on a file and in an open folder when installed.
     pub open_in_bridge: bool,
     /// Show "Copy name" there and in an item's menu. It went with `copy_path` before it had a switch and still does, so whoever
@@ -1067,6 +1079,7 @@ impl Default for MenuPrefs {
             sort: true,
             group_by: true,
             disk_usage: true,
+            rustytree: true,
             open_in_bridge: false,
             copy_name: true,
         }
@@ -1784,6 +1797,9 @@ pub struct Settings {
     /// A split tab has no shared address bar: over each pane stands the whole address row, with the pane's own buttons, address and
     /// search. Off.
     pub dual_pane_own_address: bool,
+    /// A split tab has no shared command bar: each pane has one over its list that works on that pane, so Copy in one and Paste in the
+    /// other need no click between them (issue 909, discussion 7178). Off.
+    pub dual_pane_own_toolbar: bool,
     /// The share of the tab the first pane takes (the left one, or the upper one when stacked): the divider between the two panes is
     /// dragged (issue 284: "I kept trying to drag the middle divider, but I cannot"). 0.5 is the middle.
     pub dual_pane_split: f32,
@@ -1802,6 +1818,8 @@ pub struct Settings {
     pub icon_theme: IconThemePref,
     /// Folder name of a freedesktop pack under `%APPDATA%\rustyfiles\icon-themes` (empty = none).
     pub icon_theme_pack: String,
+    /// The icons of the interface itself: buttons, menus, Settings.
+    pub interface_icons: InterfaceIcons,
     pub animations: AnimPref,
     /// How long the desktop selection rectangle fades after the button comes up, in ms (0 = gone at once).
     /// The default is KDE Kirigami's short duration, as Plasma's rubber band uses.
@@ -2224,6 +2242,10 @@ pub struct Settings {
     /// Office's own preview (which starts Word or Excel in the background, and takes seconds). A file downloaded from the internet
     /// is always read here, as Office refuses to show it.
     pub preview_office_reader: OfficeReader,
+    /// HTML files are shown as the page they make, in the preview pane and in DirectLook, by the preview handler Windows has for them
+    /// (issue 6544). Off: their text, as before. The one of Windows draws with the engine of Internet Explorer and leaves out pictures
+    /// and scripts; one from another program may run scripts and load things from the web, so nobody gets this without asking for it.
+    pub preview_html_page: bool,
     /// Folder sizes also on network drives and shares (a discussion of 2026-11-30: off keeps the network quiet while local folders
     /// are measured). Only counts while `calculate_folder_sizes` is on.
     pub folder_sizes_on_network: bool,
@@ -2792,6 +2814,8 @@ pub struct Settings {
     pub dock_search_hypersearch: bool,
     /// Remember and show recent local searches in the Dock's Start panel (opt-in).
     pub dock_search_history: bool,
+    /// Give the Dock search button its own view of recent apps, searches and additions.
+    pub dock_search_home: bool,
     /// Win+S and Win+Q open the dock's search (as a click on it) instead of Windows' search, while the Windows key opens our Start.
     /// Off by default: with it off the keys are Windows' own, as they always were.
     pub dock_win_search: bool,
@@ -3317,6 +3341,7 @@ impl Default for Settings {
             dual_pane_tab_card: false,
             dual_pane_status: false,
             dual_pane_own_address: false,
+            dual_pane_own_toolbar: false,
             dual_pane_split: 0.5,
             menu: MenuPrefs::default(),
             convert_defaults: Default::default(),
@@ -3324,6 +3349,7 @@ impl Default for Settings {
             show_scrollbar: true,
             scrollbar_always: false,
             icon_theme: IconThemePref::Windows,
+            interface_icons: InterfaceIcons::Lucide,
             icon_theme_pack: String::new(),
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
@@ -3505,6 +3531,7 @@ impl Default for Settings {
             preview_prefetch_jpeg: false,
             preview_pdf_own: cfg!(target_os = "linux"),
             preview_office_reader: OfficeReader::Downloaded,
+            preview_html_page: false,
             folder_sizes_on_network: true,
             folder_sizes_everything: false,
             duplicates_min_mb: 1,
@@ -3714,6 +3741,7 @@ impl Default for Settings {
             dock_search: DockSearch::Field,
             dock_search_hypersearch: false,
             dock_search_history: false,
+            dock_search_home: false,
             dock_win_search: false,
             shell_clip_panel: false,
             clip_keep_pins: false,
@@ -4885,6 +4913,12 @@ mod preview_pdf_tests {
         assert_eq!(unsaid.preview_pdf_own, cfg!(target_os = "linux"));
         let off: Settings = toml::from_str("preview_pdf_own = false").unwrap();
         assert!(!off.preview_pdf_own);
+    }
+
+    #[test]
+    fn an_html_file_is_shown_as_a_page_only_when_asked_for() {
+        assert!(!toml::from_str::<Settings>("").unwrap().preview_html_page, "nor in a file written before the setting");
+        assert!(toml::from_str::<Settings>("preview_html_page = true").unwrap().preview_html_page);
     }
 }
 
